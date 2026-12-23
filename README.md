@@ -133,8 +133,10 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   (`show thinking blocks` off hides them entirely).
 - **Tool output:** a tool result shows its summary (`↳ 8 results`) plus the first two lines; click
   the entry to expand the full output (or collapse it again).
-- **History, find, export, theme:** ↑/↓ on an empty input recalls prompt history (persisted in
-  `$FHB_HOME/history`), `Ctrl+R` searches it; `/find` jumps to transcript matches; `/export`
+- **History, find, export, theme:** starting `fhb -c` or `fhb --session <dir>` loads that
+  session's transcript, usage totals and prompt history at startup (so continuing a session shows
+  the conversation immediately, not a blank screen). ↑/↓ on an empty input recalls prompt history
+  (persisted in `$FHB_HOME/history`), `Ctrl+R` searches it; `/find` jumps to transcript matches; `/export`
   writes Markdown/HTML/JSON; `/theme light` remaps the palette for light terminals.
 - **Reliability & control:** transient model errors (408/409/429/5xx/network) retry with
   exponential backoff (`retries`, `retry_backoff_ms`) and fall back to `fallback_models`;
@@ -176,8 +178,9 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   (`◜◠◝◞◡◟`) appears for model-list fetches.
 - **Quitting:** Esc once clears the input and arms quit; Esc again within 2 s exits (Ctrl-C and
   Ctrl-D on an empty line also exit). On quit the TUI prints a session card with the Freeblood
-  block logo, `Continue  fhb -c`, `fhb --session <path>`, session id, model, context/cost and
-  elapsed time/turns/tool runs. Mouse wheel, ↑/↓, PgUp/PgDn scroll the transcript.
+  block logo, `Continue  <binary> -c`, `<binary> --session <path>`, session id, model,
+  context/cost and elapsed time/turns/tool runs (the binary path is the real executable, so the
+  printed commands can be pasted straight into the shell). Mouse wheel, ↑/↓, PgUp/PgDn scroll the transcript.
 - **Async:** model turns run in a forked worker; the screen stays live (spinner, animations,
   scrolling) and progress (assistant text, tool start/end, meter, context edits) arrives over a
   channel. Slash commands are handled on the UI thread.

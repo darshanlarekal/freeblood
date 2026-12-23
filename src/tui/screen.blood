@@ -923,7 +923,7 @@ fn restore_checkpoint(mut a: App, target: u64, explicit: bool) needs { std.sys.F
     for n in nums {
         if n >= chosen { remove_tree_quiet("${a.session}/checkpoints/turn-${n}") }
     }
-    match (try resume_session(mut a, a.session.clone())) {
+    match (try resume_session(mut a, a.session.clone(), false)) {
         .Ok(_) => {},
         .Err(freehand.agent.Stop { message }) => fail freehand.agent.Stop { message: message },
     }
@@ -4185,12 +4185,15 @@ fn tool_label(name: str, arguments: str) -> str {
 }
 
 /// Loads an earlier session: its config, its transcript on screen, and makes it the last session.
-fn resume_session(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { freehand.agent.Stop } {
-    let cfg_path = "$dir/config.json"
-    let loaded = freehand.config.load(cfg_path) catch {
-        std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot read $cfg_path" },
-        std.Malformed { .. } => fail freehand.agent.Stop { message: "$cfg_path is not valid UTF-8" },
-        std.json.Bad { .. } => fail freehand.agent.Stop { message: "$cfg_path is not valid JSON" },
+fn resume_session(mut a: App, dir: str, reload_cfg: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { freehand.agent.Stop } {
+    if reload_cfg {
+        let cfg_path = "$dir/config.json"
+        let loaded = freehand.config.load(cfg_path) catch {
+            std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot read $cfg_path" },
+            std.Malformed { .. } => fail freehand.agent.Stop { message: "$cfg_path is not valid UTF-8" },
+            std.json.Bad { .. } => fail freehand.agent.Stop { message: "$cfg_path is not valid JSON" },
+        }
+        a.cfg = loaded
     }
     let msgs = freehand.sessions.transcript(dir)
     // Older sessions stored the final reply only in result.md, not in transcript.json: put it back
@@ -4211,15 +4214,18 @@ fn resume_session(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys
         }
     }
     a.session = dir.clone()
-    a.cfg = loaded
     if a.cfg.api_key.is_empty() && !a.global.api_key.is_empty() {
         a.cfg.api_key = a.global.api_key.clone()
     }
-    if a.cfg.session_id.is_empty() {
-        a.cfg.session_id = "ses_${std.text.fmt_hex_u64(std.sys.Clock.now(), 16)}"
+    if reload_cfg {
+        if a.cfg.session_id.is_empty() {
+            a.cfg.session_id = "ses_${std.text.fmt_hex_u64(std.sys.Clock.now(), 16)}"
+        }
+        a.cfg = freehand.web.prepare(a.cfg)
+        a.cfg.context_extra = freehand.context.build(a.cfg)
+    } else {
+        a.cfg = freehand.web.prepare(a.cfg)
     }
-    a.cfg = freehand.web.prepare(a.cfg)
-    a.cfg.context_extra = freehand.context.build(a.cfg)
     let usage_raw = freehand.sessions.read_text_opt("$dir/usage.json") ?? ""
     if !usage_raw.is_empty() {
         let t = std.json.decode<freehand.meter.Totals>(usage_raw) catch { std.json.Bad { .. } => freehand.meter.Totals {} }
@@ -4246,6 +4252,12 @@ fn resume_session(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys
                 let s = t.trim()
                 if !s.starts_with("[harness]") && !s.starts_with("[turn") {
                     a.add(Kind.User, s, "")
+                    // Sync prompt history with the session's own user prompts.
+                    let exists_hist = a.history.contains(s.clone())
+                    if !exists_hist {
+                        a.history.push(s.clone())
+                        a.need_history_save = true
+                    }
                 }
             }
         } else if m.role == "assistant" {
@@ -4265,16 +4277,25 @@ fn resume_session(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys
             a.add(Kind.ToolOut, label, t)
         }
     }
+    a.hist_index = -1
+    a.hist_draft = ""
     a.scroll_up = 0
-    a.need_save = true
-    let recorded: bool = try {
-        std.sys.write_text("${freehand.home_root()}/last-session", dir)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
+    if reload_cfg {
+        a.need_save = true
+        let recorded: bool = try {
+            std.sys.write_text("${freehand.home_root()}/last-session", dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        a.status = if recorded { "resumed ${dir}" } else { "resumed ${dir} (could not record last-session)" }
+        a.add(Kind.Info, "resumed session ${dir} · ${msgs.len()} messages", "")
+    } else {
+        a.status = ""
+        if msgs.len() > 0 {
+            a.add(Kind.Info, "session ${dir} · ${msgs.len()} messages", "")
+        }
     }
-    a.status = if recorded { "resumed ${dir}" } else { "resumed ${dir} (could not record last-session)" }
-    a.add(Kind.Info, "resumed session ${dir} · ${msgs.len()} messages", "")
 }
 
 fn new_session(mut a: App) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { freehand.agent.Stop } {
@@ -4352,9 +4373,10 @@ fn print_exit_card(a: App, elapsed_secs: f64) needs { std.sys.Stdio } {
         out.push("\x1b[0m\n")
     }
     out.push("\n  \x1b[1mFreeblood\x1b[0m  v${VERSION}  \x1b[2m· Give the model a freeblood!\x1b[0m\n\n")
+    let bin = if a.cfg.self_cmd.is_empty() { "fhb" } else { a.cfg.self_cmd.clone() }
     out.push("  \x1b[2mSession\x1b[0m\n")
-    out.push("  \x1b[2mContinue\x1b[0m  \x1b[1mfhb -c\x1b[0m\n")
-    out.push("            \x1b[2mfhb --session ${a.session}\x1b[0m\n")
+    out.push("  \x1b[2mContinue\x1b[0m  \x1b[1m${bin} -c\x1b[0m\n")
+    out.push("            \x1b[2m${bin} --session ${a.session}\x1b[0m\n")
     if !a.cfg.session_id.is_empty() {
         out.push("  \x1b[2mSession ID\x1b[0m  ${a.cfg.session_id}\n")
     }
@@ -4408,6 +4430,15 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
     let run_started_ns = host.now()
     app.cols = ws.ws_col.to_u64()
     app.rows = ws.ws_row.to_u64()
+    // `fhb -c` / `fhb --session <dir>`: show the existing conversation and totals at startup.
+    let has_tr = freehand.sessions.read_text_opt("${app.session}/transcript.json") is .Some(_)
+    let has_res = freehand.sessions.read_text_opt("${app.session}/result.md") is .Some(_)
+    if has_tr || has_res {
+        match (try resume_session(mut app, app.session.clone(), false)) {
+            .Ok(_) => {},
+            .Err(freehand.agent.Stop { message }) => { app.add(Kind.Error, message, "") },
+        }
+    }
     let hist_raw = freehand.sessions.read_text_opt("${freehand.home_root()}/history") ?? ""
     for line in hist_raw.split("\n") {
         let t = line.trim()
@@ -4529,7 +4560,7 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
             }
             if app.need_reload {
                 app.need_reload = false
-                match (try resume_session(mut app, app.session.clone())) {
+                match (try resume_session(mut app, app.session.clone(), false)) {
                     .Ok(_) => {},
                     .Err(freehand.agent.Stop { message }) => { app.add(Kind.Error, message, "") },
                 }
@@ -4595,7 +4626,7 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
             if app.resume_target is .Some(dir) {
                 let target = dir.clone()
                 app.resume_target = Option<str>.None
-                match (try resume_session(mut app, target)) {
+                match (try resume_session(mut app, target, true)) {
                     .Ok(_) => {},
                     .Err(freehand.agent.Stop { message }) => {
                         app.add(Kind.Error, message, "")
