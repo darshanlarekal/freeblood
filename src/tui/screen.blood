@@ -18,6 +18,7 @@ const MODAL_SETTINGS: u8 = 3
 const MODAL_SKILLS: u8 = 4
 const MODAL_RESUME: u8 = 5
 const MODAL_SESSION: u8 = 6
+const KEY_F2: u32 = 57365
 const ESC_QUIT_NS: u64 = 2_000_000_000
 const ESC_HINT: str = "press Esc again to quit"
 
@@ -116,6 +117,9 @@ pub struct App {
     total_turns: u64 = 0,
     total_calls: u64 = 0,
     total_bash: u64 = 0,
+    copy_pending: Option<str> = Option.None,
+    select_mode: bool = false,
+    need_mouse_sync: bool = false,
     pending_prompt: Option<str> = Option.None,
     login_pending: bool = false,
     need_save: bool = false,
@@ -427,6 +431,47 @@ fn slash(mut a: App, line: str) -> Act {
         a.need_session = true
         return Act.Stay
     }
+    if cmd == "/copy" {
+        let what = arg.trim()
+        let label: str = if what.is_empty() || what == "last" {
+            "last reply"
+        } else if what == "all" || what == "transcript" || what == "session" {
+            "transcript"
+        } else if what == "thinking" {
+            "last thinking"
+        } else {
+            "bad"
+        }
+        if label == "bad" {
+            a.status = "usage: /copy [last|all|thinking]"
+            return Act.Stay
+        }
+        let text: str = if label == "last reply" {
+            last_assistant_text(a)
+        } else if label == "transcript" {
+            copy_transcript_text(a)
+        } else {
+            last_thinking_text(a)
+        }
+        if text.is_empty() {
+            a.status = "nothing to copy yet"
+        } else {
+            let n = text.len()
+            a.copy_pending = Option<str>.Some(text)
+            a.status = "copied ${label} (${n} chars) to clipboard"
+        }
+        return Act.Stay
+    }
+    if cmd == "/select" {
+        a.select_mode = !a.select_mode
+        a.need_mouse_sync = true
+        a.status = if a.select_mode {
+            "select mode on — drag with the mouse to select & copy · /select or F2 restores mouse"
+        } else {
+            "mouse restored (wheel scroll + click expand)"
+        }
+        return Act.Stay
+    }
     if cmd == "/login" {
         let provider: str = if arg.is_empty() { a.cfg.provider.clone() } else { arg.clone() }
         match freehand.presets.lookup(provider) {
@@ -488,7 +533,7 @@ fn slash(mut a: App, line: str) -> Act {
 pub fn slash_matches(input: str) -> Vec<str> {
     let out: Vec<str> = []
     if !input.starts_with("/") || input.contains(" ") { return out }
-    let all = ["/login", "/logout", "/model", "/reasoning", "/session", "/settings", "/skills", "/mcp", "/resume", "/new", "/help", "/quit", "/exit"]
+    let all = ["/login", "/logout", "/model", "/reasoning", "/session", "/settings", "/skills", "/mcp", "/resume", "/new", "/copy", "/select", "/help", "/quit", "/exit"]
     for c in all { if c == input { out.push(c.clone()) } }
     for c in all { if c != input && c.starts_with(input) { out.push(c.clone()) } }
     out
@@ -556,6 +601,7 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
             Act.Stay
         },
         terminal.Event.Mouse { kind, button, row, .. } => {
+            if a.select_mode { return Act.Stay }
             if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
                 let up = kind == terminal.MOUSE_SCROLL_UP
                 if a.modal == MODAL_SESSION {
@@ -860,6 +906,17 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
             let ctrl_c: u32 = 'c'
             let ctrl_d: u32 = 'd'
             let ctrl_u: u32 = 'u'
+            let ctrl_y: u32 = 'y'
+            if code == KEY_F2 {
+                a.select_mode = !a.select_mode
+                a.need_mouse_sync = true
+                a.status = if a.select_mode {
+                    "select mode on — drag with the mouse to select & copy · F2 restores mouse"
+                } else {
+                    "mouse restored (wheel scroll + click expand)"
+                }
+                return Act.Stay
+            }
             if (mods & terminal.MOD_CTRL) != 0 {
                 if code == ctrl_c {
                     a.quit = true
@@ -880,6 +937,17 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                     a.input = ""
                     a.cursor = 0
                     a.menu_index = 0
+                    return Act.Stay
+                }
+                if code == ctrl_y {
+                    let text = last_assistant_text(a)
+                    if text.is_empty() {
+                        a.status = "nothing to copy yet"
+                    } else {
+                        let n = text.len()
+                        a.copy_pending = Option<str>.Some(text)
+                        a.status = "copied last reply (${n} chars) to clipboard"
+                    }
                     return Act.Stay
                 }
                 return Act.Stay
@@ -1177,7 +1245,9 @@ fn spinner_glyph(frame: u64) -> str {
 }
 
 fn help_text() -> str {
-    "/login [provider]  save a provider's API key (hidden) and fetch its models\n/logout            remove the stored API key\n/model [name]      pick a model from a list, or switch to NAME\n/reasoning [level] set or cycle reasoning effort: low, medium, high, max (Shift+Tab cycles)\n/session           session info, context breakdown, cache rate and token totals\n/settings          thinking on/off, effort and plugin toggles\n/skills            list the skills found locally and globally\n/mcp               list the configured MCP servers\n/resume [id]       resume an earlier session (picks from a list)
+    "/login [provider]  save a provider's API key (hidden) and fetch its models\n/logout            remove the stored API key\n/model [name]      pick a model from a list, or switch to NAME\n/reasoning [level] set or cycle reasoning effort: low, medium, high, max (Shift+Tab cycles)\n/session           session info, context breakdown, cache rate and token totals
+/copy [last|all|thinking]  copy the last reply, the whole transcript or thinking to the clipboard
+/select            toggle mouse selection mode (native drag-select; F2 also toggles)\n/settings          thinking on/off, effort and plugin toggles\n/skills            list the skills found locally and globally\n/mcp               list the configured MCP servers\n/resume [id]       resume an earlier session (picks from a list)
 /new               start a fresh session (same provider and key)\n/help              this list\n/quit              leave (also /exit, Ctrl-C, or Esc twice)\nanything else is sent to the model as your next message\nkeys: Enter send · Shift+Tab cycles reasoning · Up/PgUp or wheel scroll · Tab completes commands · ? shortcuts · Esc Esc quits"
 }
 
@@ -1923,6 +1993,8 @@ fn command_desc(cmd: str) -> str {
     else if cmd == "/model" { "pick a model from a list" }
     else if cmd == "/reasoning" { "set or cycle reasoning effort: low, medium, high, max (Shift+Tab cycles)" }
     else if cmd == "/session" { "session info, context breakdown, cache rate and token totals" }
+    else if cmd == "/copy" { "copy last reply / transcript / thinking to the clipboard" }
+    else if cmd == "/select" { "toggle mouse selection mode (drag-select & copy)" }
     else if cmd == "/settings" { "thinking, reasoning effort and plugins" }
     else if cmd == "/skills" { "list the skills found in .agent/skills (local and global)" }
     else if cmd == "/mcp" { "list the configured MCP servers" }
@@ -2002,15 +2074,14 @@ fn shortcuts() -> Vec<(str, str)> {
     out.push(("shift+tab", "cycle reasoning"))
     out.push(("↑ ↓", "scroll"))
     out.push(("pgup pgdn", "scroll page"))
-    out.push(("wheel", "scroll"))
     out.push(("esc", "clear input"))
     out.push(("esc esc", "quit"))
-    out.push(("ctrl+u", "clear input"))
     out.push(("ctrl+c", "quit"))
     out.push(("/model", "pick a model"))
     out.push(("/login", "save a key"))
     out.push(("/resume", "resume session"))
-    out.push(("/new", "new session"))
+    out.push(("ctrl+y", "copy last reply"))
+    out.push(("f2", "select mode (copy)"))
     out
 }
 
@@ -2020,6 +2091,8 @@ fn paint_footer(mut g: terminal.Grid, a: App, y: u64, w: u64, now_ns: u64) {
         a.status.clone()
     } else if a.busy {
         ""
+    } else if a.select_mode {
+        "select mode · drag to copy · F2 restores mouse"
     } else {
         "? for shortcuts"
     }
@@ -2051,7 +2124,8 @@ fn paint_footer(mut g: terminal.Grid, a: App, y: u64, w: u64, now_ns: u64) {
     } else {
         let mx = terminal.put_str_clipped(mut g, 1, y, left_limit, model, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
         if !hint.is_empty() && mx + 3 < left_limit {
-            let _ = terminal.put_str_clipped(mut g, mx + 3, y, left_limit - mx - 3, hint, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+            let hint_color = if a.select_mode && !flash { freehand.fx.WARN } else { freehand.fx.DIM }
+            let _ = terminal.put_str_clipped(mut g, mx + 3, y, left_limit - mx - 3, hint, freehand.fx.style(hint_color, terminal.ATTR_NONE))
         }
     }
     if mut_right_w > 0 && w > mut_right_w + 2 {
@@ -2306,6 +2380,52 @@ fn paint_settings(mut g: terminal.Grid, a: App, conv_top: u64, conv_h: u64, w: u
             let _ = terminal.put_str_clipped(mut g, vx, y, val.len() + 1, val, freehand.fx.style_bg(val_col, bg, terminal.ATTR_BOLD))
         }
     }
+}
+
+fn last_assistant_text(a: App) -> str {
+    let i = a.entries.len()
+    while i > 0 {
+        i -= 1
+        if a.entries[i].kind is Kind.Assistant && !a.entries[i].text.is_empty() {
+            return a.entries[i].text.clone()
+        }
+    }
+    ""
+}
+
+fn last_thinking_text(a: App) -> str {
+    let i = a.entries.len()
+    while i > 0 {
+        i -= 1
+        if a.entries[i].kind is Kind.Thinking && !a.entries[i].text.is_empty() {
+            return a.entries[i].text.clone()
+        }
+    }
+    ""
+}
+
+/// Plain-text rendering of the conversation for the clipboard.
+fn copy_transcript_text(a: App) -> str {
+    let out = ""
+    for idx in 0..a.entries.len() {
+        let e = a.entries[idx]
+        if e.kind is Kind.User {
+            out.push("› ${e.text}\n\n")
+        } else if e.kind is Kind.Assistant {
+            if !e.text.is_empty() { out.push("${e.text}\n\n") }
+        } else if e.kind is Kind.Thinking {
+            out.push("✻ Thinking\n${e.text}\n\n")
+        } else if e.kind is Kind.Tool {
+            out.push("${e.text.trim()}\n")
+        } else if e.kind is Kind.ToolOut {
+            out.push("${e.text.trim()}\n")
+            if !e.extra.is_empty() { out.push("${e.extra.trim_end()}\n") }
+            out.push("\n")
+        } else if e.kind is Kind.Error {
+            out.push("${e.text}\n\n")
+        }
+    }
+    out.trim_end()
 }
 
 fn est_tok(text: str) -> u64 {
@@ -2949,6 +3069,14 @@ fn job_cfg_json(a: App) -> str {
     std.json.encode(a.cfg.clone())
 }
 
+/// Which terminal multiplexer is hosting us, for OSC 52 clipboard passthrough.
+fn detect_mux() -> terminal.Mux needs { std.sys.Env } {
+    if !(std.sys.Env.var("TMUX") ?? "").is_empty() { terminal.Mux.Tmux }
+    else if !(std.sys.Env.var("STY") ?? "").is_empty() { terminal.Mux.Screen }
+    else if !(std.sys.Env.var("ZELLIJ") ?? "").is_empty() { terminal.Mux.Zellij }
+    else { terminal.Mux.None }
+}
+
 // ---- the loop ------------------------------------------------------------------------------------ //
 
 pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Config, global_in: freehand.config.Config) -> u8
@@ -2983,6 +3111,7 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
     let dirty = true
     let status_shown = ""
     let status_ns: u64 = 0
+    let mux = detect_mux()
     scope {
         while !quit && host.is_tty() {
             loop {
@@ -3107,6 +3236,28 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                     0u8
                 }
                 handles.push_linear(move t)
+                dirty = true
+            }
+            // Clipboard writes (OSC 52) and the mouse-capture toggle for native selection.
+            if app.copy_pending is .Some(text) {
+                let payload = text.clone()
+                app.copy_pending = Option<str>.None
+                let seq = terminal.clip_seq_for(payload, mux)
+                if seq.is_empty() {
+                    app.status = "text is too large for the clipboard"
+                } else {
+                    let seq_bytes = std.bytes.of_str(seq)
+                    let _ = host.write(seq_bytes.view_of())
+                }
+                dirty = true
+            }
+            if app.need_mouse_sync {
+                app.need_mouse_sync = false
+                if app.select_mode {
+                    let _ = host.write(b"\x1b[?1016l\x1b[?1003l\x1b[?1006l")
+                } else {
+                    let _ = host.write(b"\x1b[?1003h\x1b[?1006h")
+                }
                 dirty = true
             }
             // A flash message ("settings saved", "model set to …") fades after a few seconds.
@@ -3295,6 +3446,38 @@ test "/session opens the session panel on the next loop tick" {
     assert a.modal == MODAL_NONE
 }
 
+test "copy and select commands plus Ctrl+Y and F2" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    a.add(Kind.User, "hi", "")
+    a.add(Kind.Assistant, "answer one", "")
+    let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }
+    a.insert_paste("/copy")
+    let _ = a.on_key(enter, "", 0)
+    assert a.copy_pending == .Some("answer one")
+    assert a.status.contains("copied last reply")
+    a.copy_pending = Option<str>.None
+    let ctrl_y = terminal.Event.Key { code: 121u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    let _ = a.on_key(ctrl_y, "", 0)
+    assert a.copy_pending == .Some("answer one")
+    a.copy_pending = Option<str>.None
+    a.insert_paste("/copy all")
+    let _ = a.on_key(enter, "", 0)
+    let copied = a.copy_pending.clone() ?? ""
+    assert copied.contains("› hi") && copied.contains("answer one")
+    a.copy_pending = Option<str>.None
+    a.insert_paste("/select")
+    let _ = a.on_key(enter, "", 0)
+    assert a.select_mode && a.need_mouse_sync
+    let f2 = terminal.Event.Key { code: KEY_F2, mods: 0, kind: terminal.KEY_PRESS }
+    let _ = a.on_key(f2, "", 0)
+    assert !a.select_mode && a.need_mouse_sync
+    a.need_mouse_sync = false
+    // mouse events are ignored while selecting with the native terminal
+    a.select_mode = true
+    let _ = a.on_key(terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: 3, mods: 0 }, "", 0)
+    assert !a.select_mode == false
+}
+
 test "kfmt shortens token counts" {
     assert kfmt(512) == "512"
     assert kfmt(48_200) == "48.2K"
@@ -3359,7 +3542,7 @@ test "wrap_text breaks long lines and keeps short ones" {
 
 test "slash menu matches commands, exact match first" {
     let all = slash_matches("/")
-    assert all.len() == 13
+    assert all.len() == 15
     let lo = slash_matches("/lo")
     assert lo == ["/login", "/logout"]
     let mo = slash_matches("/model")

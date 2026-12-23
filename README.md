@@ -120,6 +120,12 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   (`show thinking blocks` off hides them entirely).
 - **Tool output:** a tool result shows its summary (`↳ 8 results`) plus the first two lines; click
   the entry to expand the full output (or collapse it again).
+- **Copying & selecting:** `Ctrl+Y` or `/copy` copies the last assistant reply to the clipboard
+  (OSC 52 — works over SSH and inside tmux/screen), `/copy all` copies the whole conversation and
+  `/copy thinking` the last reasoning block. Terminals normally capture mouse drags while mouse
+  reporting is on; `/select` or **F2** toggles a select mode that turns mouse reporting off so you
+  can drag-select and copy with the terminal's own shortcut (the footer shows a warning-coloured
+  `select mode` hint); press F2 or `/select` again to restore wheel-scroll and click-to-expand.
 - **`/skills` panel:** a scrollable overlay listing each skill with its name, path and wrapped
   description (↑↓ / PgUp PgDn / mouse wheel scroll, Esc closes). The mouse wheel also scrolls the
   transcript and moves the selection in the model picker, resume picker and settings panels.
@@ -151,7 +157,7 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   context-window usage bar, last-call cache hit, cumulative input/output/cached tokens and cost,
   plus an estimated breakdown of the next request by system prompt, skills catalogue, MCP note,
   tool schemas, user messages, assistant replies, tool calls, tool results and harness notes),
-  `/new`, `/help`, `/quit`.
+  `/copy [last|all|thinking]`, `/select` (mouse selection mode), `/new`, `/help`, `/quit`.
 - Anything not starting with `/` is sent to the model as the next message of the same session.
 - `fhb "task"` or a piped prompt stays headless; only a terminal with no prompt opens the TUI.
 
