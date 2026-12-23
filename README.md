@@ -149,7 +149,10 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   turn (files + transcript), `/rewind N` goes back to turn N, `/branch` forks the session.
 - **Vision:** pasting an image path (or picking an image from the `@` file menu) inserts an inline
   chip token like `🖼 @pasted-image-1.png` into the input; on send it becomes `[image #N: path]`
-  and is sent as an image part (OpenAI chat, Responses and Anthropic). The `screenshot` tool
+  and is sent as an image part (OpenAI chat, Responses and Anthropic). **Ctrl+V** (or an empty
+  bracketed paste) reads the system clipboard directly: a clipboard image (`image/png`, `jpeg`,
+  `webp`) is saved under `$FHB_HOME/pastes/` and attached as a chip (Wayland `wl-paste`, X11
+  `xclip`/`xsel`, macOS `pngpaste`); clipboard text is pasted as usual. The `screenshot` tool
   captures the screen and attaches it the same way.
 - **Subagents:** the `task` tool runs a separate `fhb` session in the same workdir with the same
   provider/model and returns its final reply.

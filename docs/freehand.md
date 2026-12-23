@@ -82,7 +82,9 @@ Under `$FHB_HOME/sessions/<id>/` (default `~/.fhb/sessions/`):
   ImageMagick `import`) and attach it for vision models; pasting an image path (or picking an
   image in the `@` file menu) inserts an inline `🖼 @file.png` chip token, and on send it becomes
   an `[image #N: path]` marker that is sent as an image part for OpenAI chat, Responses and
-  Anthropic.
+  Anthropic. Ctrl+V (or an empty bracketed paste) reads the clipboard directly: a clipboard image
+  is saved under `$FHB_HOME/pastes/` and attached (wl-paste on Wayland, xclip/xsel on X11,
+  pngpaste on macOS); text is pasted normally.
 - **`task`** — delegate a self-contained task to a subagent: a separate `fhb` session in the same
   workdir with the same provider/model, returning its final reply.
 

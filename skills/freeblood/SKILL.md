@@ -51,7 +51,8 @@ reorganize its own context at any time.
 - `web_fetch` — fetch a URL (redirects followed), HTML converted to readable markdown-ish text.
 - `screenshot` — capture the screen to a PNG and attach it for vision models; pasting an image
   path (or picking one in the `@` file menu) inserts an inline `🖼 @file.png` chip that becomes
-  an `[image #N: path]` image part on send.
+  an `[image #N: path]` image part on send. Ctrl+V reads the system clipboard: clipboard images
+  are saved to `$FHB_HOME/pastes/` and attached (wl-paste/xclip/pngpaste), text is pasted.
 - `task` — delegate a self-contained task to a subagent (separate `fhb` session, same
   provider/model).
 

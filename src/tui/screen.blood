@@ -166,6 +166,7 @@ pub struct App {
     find_pos: u64 = 0,
     need_history_save: bool = false,
     need_image_dims: bool = false,
+    need_paste_clipboard: bool = false,
     copy_pending: Option<str> = Option.None,
     select_mode: bool = false,
     need_mouse_sync: bool = false,
@@ -1206,10 +1207,16 @@ fn freehand_image_check(a: App, chosen: str) -> bool {
 pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Act {
     match ev {
         terminal.Event.Paste { .. } => {
-            a.insert_paste(paste)
+            clear_esc_hint(mut a)
+            if paste.is_empty() {
+                a.need_paste_clipboard = true
+            } else {
+                a.insert_paste(paste)
+            }
             Act.Stay
         },
         terminal.Event.Mouse { kind, button, row, .. } => {
+            clear_esc_hint(mut a)
             if a.select_mode { return Act.Stay }
             if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
                 let up = kind == terminal.MOUSE_SCROLL_UP
@@ -1664,6 +1671,11 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                     a.menu_index = 0
                     a.pastes.clear()
                     a.images.clear()
+                    return Act.Stay
+                }
+                let ctrl_v: u32 = 'v'
+                if code == ctrl_v {
+                    a.need_paste_clipboard = true
                     return Act.Stay
                 }
                 let ctrl_r: u32 = 'r'
@@ -4330,6 +4342,56 @@ fn job_cfg_json(a: App) -> str {
     std.json.encode(a.cfg.clone())
 }
 
+fn sh_quote(s: str) -> str {
+    "'${s.replace("'", "'\\''")}'"
+}
+
+/// Reads the system clipboard: an image (Wayland wl-paste, X11 xclip, macOS pngpaste) is saved
+/// under `$FHB_HOME/pastes` and attached as a chip; plain text goes through insert_paste.
+fn paste_from_clipboard(mut a: App) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let dir = "${freehand.home_root()}/pastes"
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made {
+        a.status = "cannot create ${dir} for clipboard images"
+        return
+    }
+    let ts = std.sys.Clock.now()
+    let png = "${dir}/paste_${ts}.png"
+    let jpg = "${dir}/paste_${ts}.jpg"
+    let webp = "${dir}/paste_${ts}.webp"
+    let txt = "${dir}/paste_${ts}.txt"
+    let q_png = sh_quote(png)
+    let q_jpg = sh_quote(jpg)
+    let q_webp = sh_quote(webp)
+    let q_txt = sh_quote(txt)
+    let script = "if command -v wl-paste >/dev/null 2>&1; then case \"$(wl-paste --list-types 2>/dev/null || true)\" in *image/png*) wl-paste --no-newline --type image/png > ${q_png} 2>/dev/null && [ -s ${q_png} ] && { echo IMAGE_PNG; exit 0; } ;; *image/jpeg*) wl-paste --no-newline --type image/jpeg > ${q_jpg} 2>/dev/null && [ -s ${q_jpg} ] && { echo IMAGE_JPG; exit 0; } ;; *image/webp*) wl-paste --no-newline --type image/webp > ${q_webp} 2>/dev/null && [ -s ${q_webp} ] && { echo IMAGE_WEBP; exit 0; } ;; esac; wl-paste --no-newline > ${q_txt} 2>/dev/null && [ -s ${q_txt} ] && { echo TEXT; exit 0; }; fi; if command -v xclip >/dev/null 2>&1; then case \"$(xclip -selection clipboard -t TARGETS -o 2>/dev/null || true)\" in *image/png*) xclip -selection clipboard -t image/png -o > ${q_png} 2>/dev/null && [ -s ${q_png} ] && { echo IMAGE_PNG; exit 0; } ;; esac; xclip -selection clipboard -o > ${q_txt} 2>/dev/null && [ -s ${q_txt} ] && { echo TEXT; exit 0; }; fi; if command -v xsel >/dev/null 2>&1; then xsel --clipboard > ${q_txt} 2>/dev/null && [ -s ${q_txt} ] && { echo TEXT; exit 0; }; fi; if command -v pngpaste >/dev/null 2>&1; then pngpaste ${q_png} >/dev/null 2>&1 && [ -s ${q_png} ] && { echo IMAGE_PNG; exit 0; }; fi; echo EMPTY"
+    let out = freehand.bash.run(script, 15, a.cfg.workdir, 2000, "${dir}/paste_log.txt")
+    let marker = out.text.trim()
+    if marker.starts_with("IMAGE") {
+        let path: str = if marker.contains("JPG") { jpg.clone() } else if marker.contains("WEBP") { webp.clone() } else { png.clone() }
+        if attach_image(mut a, path) {
+            let d = freehand.image.dims(a.images[a.images.len() - 1].path)
+            let last = a.images.len() - 1
+            let dims_val: str = if d.is_empty() { "missing" } else { d.clone() }
+            a.images[last].dims = dims_val
+            a.need_image_dims = false
+            let tok = a.images[a.images.len() - 1].token.clone()
+            a.status = if d.is_empty() { "attached ${tok}" } else { "attached ${tok} (${d})" }
+        }
+    } else if marker == "TEXT" {
+        let text = freehand.sessions.read_text_opt(txt) ?? ""
+        if !text.is_empty() { a.insert_paste(text) }
+    } else {
+        a.status = "clipboard has no image or text (Wayland needs wl-clipboard; X11 needs xclip/xsel)"
+    }
+    let _ok: bool = try { std.sys.Fs.remove(txt)?; true } catch { std.sys.IoError { .. } => false }
+}
+
 fn ansi_fg(hex: u32) -> str {
     let r = (hex >> 16) & 255
     let g = (hex >> 8) & 255
@@ -4509,6 +4571,11 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                         app.images[i].dims = if d.is_empty() { "missing" } else { d }
                     }
                 }
+                dirty = true
+            }
+            if app.need_paste_clipboard {
+                app.need_paste_clipboard = false
+                paste_from_clipboard(mut app)
                 dirty = true
             }
             if app.need_history_save {
