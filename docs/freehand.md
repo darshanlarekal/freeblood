@@ -79,9 +79,10 @@ Under `$FHB_HOME/sessions/<id>/` (default `~/.fhb/sessions/`):
 - **`web_fetch`** — fetch a URL directly (redirects followed), convert HTML to readable
   markdown-ish text, truncate to `web_fetch_max_chars`.
 - **`screenshot`** — capture the screen to a PNG (`grim`, `gnome-screenshot`, `scrot` or
-  ImageMagick `import`) and attach it for vision models; `/image <path>` and pasting an image
-  path attach images the same way (`[image #N: path]` markers become image parts in the request
-  for OpenAI chat, Responses and Anthropic).
+  ImageMagick `import`) and attach it for vision models; pasting an image path (or picking an
+  image in the `@` file menu) inserts an inline `🖼 @file.png` chip token, and on send it becomes
+  an `[image #N: path]` marker that is sent as an image part for OpenAI chat, Responses and
+  Anthropic.
 - **`task`** — delegate a self-contained task to a subagent: a separate `fhb` session in the same
   workdir with the same provider/model, returning its final reply.
 

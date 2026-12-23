@@ -74,6 +74,14 @@ struct PasteItem {
     dims: str = "",
 }
 
+/// An image attached inline in the input as a chip token like `🖼 @pasted-image-1.png`.
+struct ImageAttach {
+    token: str,
+    name: str,
+    path: str,
+    dims: str = "",
+}
+
 /// One line in the /session panel.
 struct SessionRow {
     text: str,
@@ -134,6 +142,7 @@ pub struct App {
     total_calls: u64 = 0,
     total_bash: u64 = 0,
     pastes: Vec<PasteItem> = [],
+    images: Vec<ImageAttach> = [],
     files: Vec<str> = [],
     files_loaded: bool = false,
     need_files: bool = false,
@@ -488,19 +497,6 @@ fn slash(mut a: App, line: str) -> Act {
         a.need_session = true
         return Act.Stay
     }
-    if cmd == "/image" {
-        let path = arg.trim()
-        if path.is_empty() {
-            a.status = "usage: /image <path-to-png-or-jpg>"
-        } else if !freehand.plugins.enabled(a.cfg, "vision") {
-            a.status = "the vision plugin is off (enable it in /plugins or /settings)"
-        } else {
-            a.pastes.push(PasteItem { text: path.clone(), chars: 0, kind: 1, dims: "" })
-            a.need_image_dims = true
-            a.status = "attached image #${a.pastes.len()}"
-        }
-        return Act.Stay
-    }
     if cmd == "/compact" {
         if a.busy {
             a.status = "still working — wait for the turn to finish"
@@ -755,7 +751,7 @@ fn slash(mut a: App, line: str) -> Act {
 pub fn slash_matches(input: str) -> Vec<str> {
     let out: Vec<str> = []
     if !input.starts_with("/") || input.contains(" ") { return out }
-    let all = ["/login", "/logout", "/model", "/reasoning", "/session", "/settings", "/plugins", "/skills", "/mcp", "/resume", "/new", "/image", "/compact", "/undo", "/rewind", "/checkpoints", "/branch", "/find", "/export", "/theme", "/plan", "/copy", "/select", "/help", "/quit", "/exit"]
+    let all = ["/login", "/logout", "/model", "/reasoning", "/session", "/settings", "/plugins", "/skills", "/mcp", "/resume", "/new", "/compact", "/undo", "/rewind", "/checkpoints", "/branch", "/find", "/export", "/theme", "/plan", "/copy", "/select", "/help", "/quit", "/exit"]
     for c in all { if c == input { out.push(c.clone()) } }
     for c in all { if c != input && c.starts_with(input) { out.push(c.clone()) } }
     out
@@ -1120,16 +1116,50 @@ fn count_newlines(s: str) -> u64 {
     n
 }
 
+fn file_basename(path: str) -> str {
+    let p = path.trim()
+    let slash = p.rfind("/") catch { std.NotFound { .. } => p.len() }
+    if slash < p.len() { p[slash + 1..].clone() } else { p.clone() }
+}
+
+/// Attaches an image path as an inline chip token (`🖼 @file.png`) at the cursor.
+pub fn attach_image(mut a: App, raw_path: str) -> bool {
+    if !freehand.plugins.enabled(a.cfg, "vision") {
+        a.status = "the vision plugin is off (enable it in /plugins or /settings)"
+        return false
+    }
+    let mut_path = raw_path.trim().clone()
+    if mut_path.starts_with("file://") { mut_path = mut_path[7..].clone() }
+    if mut_path.is_empty() { return false }
+    let base = file_basename(mut_path)
+    let token = "🖼 @${base}"
+    // Already attached: just insert the same token.
+    let existing = false
+    for i in 0..a.images.len() {
+        if a.images[i].path == mut_path { existing = true }
+    }
+    if !existing {
+        a.images.push(ImageAttach { token: token.clone(), name: base.clone(), path: mut_path.clone(), dims: "" })
+        a.need_image_dims = true
+    }
+    let need_space = a.cursor > 0 && a.input.byte(prev_boundary(a.input, a.cursor)) != 32
+    let ins = if need_space { " ${token} " } else { "${token} " }
+    let (s, c) = insert_at(a.input, a.cursor, ins)
+    a.input = s
+    a.cursor = c
+    a.menu_index = 0
+    a.file_index = 0
+    a.hist_index = -1
+    a.status = "attached image ${token}"
+    true
+}
+
 /// Large pastes (long text or several lines) become a chip instead of flooding the input line.
 pub fn App.insert_paste(mut a: App, paste: str) {
     if a.modal == MODAL_SESSION { return }
     let raw = paste.replace("\r\n", "\n").replace("\r", "\n")
     if a.modal == MODAL_NONE && freehand.plugins.enabled(a.cfg, "vision") && !raw.contains("\n") && !raw.trim().contains(" ") && freehand.image.looks_image(raw) {
-        let mut_path = raw.trim().clone()
-        if mut_path.starts_with("file://") { mut_path = mut_path[7..].clone() }
-        a.pastes.push(PasteItem { text: mut_path, chars: 0, kind: 1, dims: "" })
-        a.need_image_dims = true
-        a.status = "attached image #${a.pastes.len()}"
+        let _ = attach_image(mut a, raw.trim())
         return
     }
     if a.modal == MODAL_NONE && (raw.len() > 240 || count_newlines(raw) >= 3) {
@@ -1166,6 +1196,10 @@ pub fn App.insert_paste(mut a: App, paste: str) {
         a.file_index = 0
         if !a.files_loaded && at_token_start(a.input, a.cursor) >= 0 { a.need_files = true }
     }
+}
+
+fn freehand_image_check(a: App, chosen: str) -> bool {
+    freehand.image.looks_image(chosen) && freehand.plugins.enabled(a.cfg, "vision")
 }
 
 /// One terminal event's effect on the screen. `now_ns` is the monotonic clock for Esc-twice quit.
@@ -1629,6 +1663,7 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                     a.cursor = 0
                     a.menu_index = 0
                     a.pastes.clear()
+                    a.images.clear()
                     return Act.Stay
                 }
                 let ctrl_r: u32 = 'r'
@@ -1691,6 +1726,7 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                 a.cursor = 0
                 a.menu_index = 0
                 a.pastes.clear()
+                a.images.clear()
                 a.status = ESC_HINT
                 return Act.Stay
             }
@@ -1747,6 +1783,15 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                     let chosen = fm[idx].clone()
                     let start = at_token_start(a.input, a.cursor).to_u64()
                     let end = std.num.min(a.cursor, a.input.len())
+                    if freehand_image_check(a, chosen) {
+                        let pre: view str = a.input[0..start]
+                        let post: view str = a.input[end..]
+                        a.input = "${pre}${post}"
+                        a.cursor = start
+                        let full = if chosen.starts_with("/") { chosen.clone() } else if a.cfg.workdir.is_empty() { chosen.clone() } else { "${a.cfg.workdir}/${chosen}" }
+                        let _ = attach_image(mut a, full)
+                        return Act.Stay
+                    }
                     let pre: view str = a.input[0..start]
                     let post: view str = a.input[end..]
                     let ins = "@${chosen} "
@@ -1788,7 +1833,7 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                     a.menu_index = 0
                     return slash(mut a, line)
                 }
-                let full = expand_prompt(line, a.pastes)
+                let full = expand_prompt(line, a.pastes, a.images)
                 let shown = display_prompt(line, a.pastes)
                 if a.history.len() == 0 || a.history[a.history.len() - 1] != line {
                     a.history.push(line.clone())
@@ -1805,6 +1850,7 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                 a.cursor = 0
                 a.menu_index = 0
                 a.pastes.clear()
+                a.images.clear()
                 a.add(Kind.User, shown, "")
                 a.scroll_up = 0
                 a.busy = true
@@ -2072,7 +2118,6 @@ fn help_text() -> str {
 /export [md|html|json] [path]  export the conversation to a file
 /theme [dark|light]  switch the TUI theme
 /plan <task>       ask for a plan only (no file changes)
-/image <path>      attach an image (vision models)
 /copy [last|all|thinking]  copy the last reply, the whole transcript or thinking to the clipboard
 /select            toggle mouse selection mode (native drag-select; F2 also toggles)\n/settings          thinking on/off, effort and plugin toggles\n/skills            list the skills found locally and globally\n/mcp               list the configured MCP servers\n/resume [id]       resume an earlier session (picks from a list)
 /new               start a fresh session (same provider and key)\n/help              this list\n/quit              leave (also /exit, Ctrl-C, or Esc twice)\nanything else is sent to the model as your next message\nkeys: Enter send · Shift+Tab cycles reasoning · Up/PgUp or wheel scroll · Tab completes commands · ? shortcuts · Esc Esc quits"
@@ -2493,16 +2538,16 @@ fn pad2(v: u64) -> str {
 }
 
 /// The model-facing prompt: typed text followed by each pasted block.
-fn expand_prompt(typed: str, pastes: Vec<PasteItem>) -> str {
+fn expand_prompt(typed: str, pastes: Vec<PasteItem>, images: Vec<ImageAttach>) -> str {
     let out = typed.clone()
+    for i in 0..images.len() {
+        let img = images[i]
+        out = out.replace(img.token, "[image #${i + 1}: ${img.path}]")
+    }
     for i in 0..pastes.len() {
         let p = pastes[i]
         if !out.is_empty() { out.push("\n\n") }
-        if p.kind == 1 {
-            out.push("--- image #${i + 1} (${p.dims}) ---\n[image #${i + 1}: ${p.text}]")
-        } else {
-            out.push("--- pasted #${i + 1} (${fmt_num(p.chars)} chars) ---\n${p.text}")
-        }
+        out.push("--- pasted #${i + 1} (${fmt_num(p.chars)} chars) ---\n${p.text}")
     }
     out
 }
@@ -2512,12 +2557,7 @@ fn display_prompt(typed: str, pastes: Vec<PasteItem>) -> str {
     let out = typed.clone()
     for i in 0..pastes.len() {
         if !out.is_empty() { out.push(" ") }
-        if pastes[i].kind == 1 {
-            let d: str = if pastes[i].dims.is_empty() { "image" } else { pastes[i].dims.clone() }
-            out.push("🖼 #${i + 1} · ${d}")
-        } else {
-            out.push("▣ #${i + 1} · ${fmt_num(pastes[i].chars)} chars")
-        }
+        out.push("▣ #${i + 1} · ${fmt_num(pastes[i].chars)} chars")
     }
     out
 }
@@ -2529,12 +2569,7 @@ fn paste_chip_rows(a: App, w: u64) -> Vec<str> {
     let limit = if w > 8 { w - 4 } else { 10 }
     let cur = ""
     for i in 0..a.pastes.len() {
-        let chip: str = if a.pastes[i].kind == 1 {
-            let d: str = if a.pastes[i].dims.is_empty() { "image" } else { a.pastes[i].dims.clone() }
-            " 🖼 #${i + 1} · ${d} "
-        } else {
-            " ▣ #${i + 1} · ${fmt_num(a.pastes[i].chars)} chars "
-        }
+        let chip = " ▣ #${i + 1} · ${fmt_num(a.pastes[i].chars)} chars "
         if !cur.is_empty() && width_of(cur) + width_of(chip) + 1 > limit {
             rows.push(cur.clone())
             cur = ""
@@ -2687,10 +2722,43 @@ fn paint_input(mut g: terminal.Grid, a: App, y: u64) {
     let max_lines: u64 = 5
     let start_line = if cur_line + 1 > max_lines { cur_line + 1 - max_lines } else { 0 }
     let end_line = std.num.min(start_line + max_lines, lines.len())
+    let chip_style = freehand.fx.style_bg(freehand.fx.TEXT, freehand.fx.BAND, terminal.ATTR_BOLD)
+    let text_style = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
     for i in start_line..end_line {
         let l = lines[i]
         let row_y = mut_row + (i - start_line)
-        let _ = terminal.put_str_clipped(mut g, x, row_y, avail, a.input[l.start..l.end], freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE))
+        let line_text = a.input[l.start..l.end]
+        let mut_x = x
+        let pos: u64 = 0
+        loop {
+            if pos >= line_text.len() { break }
+            // find the earliest image token in the rest of this line
+            let best: i64 = -1
+            let best_len: u64 = 0
+            for ti in 0..a.images.len() {
+                let tok = a.images[ti].token.clone()
+                if tok.is_empty() { continue }
+                let rel = line_text[pos..].find(tok) catch { std.NotFound { .. } => continue }
+                if best < 0 || rel < best.to_u64() {
+                    best = rel.to_i64()
+                    best_len = tok.len()
+                }
+            }
+            if best < 0 {
+                if mut_x < w {
+                    let _ = terminal.put_str_clipped(mut g, mut_x, row_y, w - mut_x - 1, line_text[pos..], text_style)
+                }
+                break
+            }
+            let at = best.to_u64()
+            if at > pos && mut_x < w {
+                mut_x = terminal.put_str_clipped(mut g, mut_x, row_y, w - mut_x - 1, line_text[pos..at], text_style)
+            }
+            if mut_x < w {
+                mut_x = terminal.put_str_clipped(mut g, mut_x, row_y, w - mut_x - 1, line_text[at..at + best_len], chip_style)
+            }
+            pos = at + best_len
+        }
         if i == cur_line {
             let cx = x + cur_col
             if cx < w { terminal.put_char(mut g, cx, row_y, std.text.Char(32), cursor_style) }
@@ -2984,7 +3052,6 @@ fn command_desc(cmd: str) -> str {
     else if cmd == "/model" { "pick a model from a list" }
     else if cmd == "/reasoning" { "set or cycle reasoning effort: low, medium, high, max (Shift+Tab cycles)" }
     else if cmd == "/session" { "session info, context breakdown, cache rate and token totals" }
-    else if cmd == "/image" { "attach an image file (vision models)" }
     else if cmd == "/compact" { "summarize the transcript to free context" }
     else if cmd == "/undo" { "restore before the last turn" }
     else if cmd == "/rewind" { "restore before turn N" }
@@ -4169,6 +4236,7 @@ fn resume_session(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys
     }
     a.entries.clear()
     a.pastes.clear()
+    a.images.clear()
     a.files.clear()
     a.files_loaded = false
     a.file_index = 0
@@ -4218,6 +4286,7 @@ fn new_session(mut a: App) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fail
     a.cfg.session_id = "ses_${std.text.fmt_hex_u64(std.sys.Clock.now(), 16)}"
     a.entries.clear()
     a.pastes.clear()
+    a.images.clear()
     a.files.clear()
     a.files_loaded = false
     a.file_index = 0
@@ -4338,10 +4407,10 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
             }
             if app.need_image_dims {
                 app.need_image_dims = false
-                for i in 0..app.pastes.len() {
-                    if app.pastes[i].kind == 1 && app.pastes[i].dims.is_empty() {
-                        let d = freehand.image.dims(app.pastes[i].text)
-                        app.pastes[i].dims = if d.is_empty() { "missing" } else { d }
+                for i in 0..app.images.len() {
+                    if app.images[i].dims.is_empty() {
+                        let d = freehand.image.dims(app.images[i].path)
+                        app.images[i].dims = if d.is_empty() { "missing" } else { d }
                     }
                 }
                 dirty = true
@@ -4887,7 +4956,7 @@ test "wrap_text breaks long lines and keeps short ones" {
 
 test "slash menu matches commands, exact match first" {
     let all = slash_matches("/")
-    assert all.len() == 26
+    assert all.len() == 25
     let lo = slash_matches("/lo")
     assert lo == ["/login", "/logout"]
     let mo = slash_matches("/model")
@@ -5187,14 +5256,30 @@ test "prompt history: Up/Down recall and Ctrl+R search" {
     assert a.input == "first prompt"
 }
 
-test "slash /image /theme /plan /find" {
+test "image attachments become inline chips and expand to image markers" {
     let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
     let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }
-    a.insert_paste("/image /tmp/pic.png")
-    let _ = a.on_key(enter, "", 0)
-    assert a.pastes.len() == 1 && a.pastes[0].kind == 1 && a.pastes[0].text == "/tmp/pic.png"
+    assert attach_image(mut a, "/tmp/pic.png")
+    assert a.images.len() == 1
+    assert a.input == "🖼 @pic.png "
     assert a.need_image_dims
-    a.pastes.clear()
+    a.insert_paste("what is this?")
+    assert a.input == "🖼 @pic.png what is this?"
+    let act = a.on_key(enter, "", 0)
+    assert act is Act.Turn
+    assert a.images.len() == 0
+    let prompt = a.pending_prompt ?? ""
+    assert prompt == "[image #1: /tmp/pic.png] what is this?"
+    assert a.entries[0].text == "🖼 @pic.png what is this?"
+    // pasting an image path also creates the inline chip
+    let b = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    b.insert_paste("/tmp/photo.jpg")
+    assert b.images.len() == 1 && b.input == "🖼 @photo.jpg "
+}
+
+test "slash /theme /plan /find" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }
     a.insert_paste("/theme light")
     let _ = a.on_key(enter, "", 0)
     assert a.cfg.theme == "light" && a.global.theme == "light"

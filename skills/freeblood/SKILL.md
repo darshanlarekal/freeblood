@@ -49,8 +49,9 @@ reorganize its own context at any time.
 - `web_search` — free search across keyed tiers (Tavily/Exa/Brave/Serper env keys), SearXNG
   (`SEARX_URL`), or keyless Parallel MCP → Exa MCP → Tavily keyless → Wikipedia → DuckDuckGo.
 - `web_fetch` — fetch a URL (redirects followed), HTML converted to readable markdown-ish text.
-- `screenshot` — capture the screen to a PNG and attach it for vision models; `/image <path>`
-  and pasting an image path also attach images.
+- `screenshot` — capture the screen to a PNG and attach it for vision models; pasting an image
+  path (or picking one in the `@` file menu) inserts an inline `🖼 @file.png` chip that becomes
+  an `[image #N: path]` image part on send.
 - `task` — delegate a self-contained task to a subagent (separate `fhb` session, same
   provider/model).
 
@@ -86,7 +87,7 @@ with a palette, context bar + slam animation when the transcript is edited, acti
 command menu, `@` file completion, paste chips for large pastes, multi-line input, collapsible
 thinking/tool output, OSC 8 links, OSC 52 clipboard (`/copy [last|all|thinking]`, Ctrl+Y),
 `/select`/F2 for native mouse selection, prompt history (↑/↓, Ctrl+R), `/find`, `/export`,
-`/theme`, `/plan`, `/image`, `/compact`, `/undo`, `/rewind`, `/checkpoints`, `/branch`,
+`/theme`, `/plan`, `/compact`, `/undo`, `/rewind`, `/checkpoints`, `/branch`,
 `/session` context/cache/token diagnostics, `/skills`, `/resume`, `/settings`, `/login` provider
 picker, `/plugins`, `/new`, `/mcp`, `/help`, `/quit`. Checkpoints live in
 `<session>/checkpoints/turn-N/`. CLI subcommands:

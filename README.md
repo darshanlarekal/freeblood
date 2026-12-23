@@ -145,9 +145,10 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
 - **Checkpoints:** each user turn snapshots the transcript/result into
   `<session>/checkpoints/turn-N/` and backs up files before `edit`; `/undo` restores the last
   turn (files + transcript), `/rewind N` goes back to turn N, `/branch` forks the session.
-- **Vision:** pasting an image path or `/image <path>` shows a `🖼 #1 · 1568×271` chip and sends
-  `[image #N: path]` markers as image parts (OpenAI chat, Responses and Anthropic); the
-  `screenshot` tool captures the screen and attaches it the same way.
+- **Vision:** pasting an image path (or picking an image from the `@` file menu) inserts an inline
+  chip token like `🖼 @pasted-image-1.png` into the input; on send it becomes `[image #N: path]`
+  and is sent as an image part (OpenAI chat, Responses and Anthropic). The `screenshot` tool
+  captures the screen and attaches it the same way.
 - **Subagents:** the `task` tool runs a separate `fhb` session in the same workdir with the same
   provider/model and returns its final reply.
 - **Copying & selecting:** `Ctrl+Y` or `/copy` copies the last assistant reply to the clipboard
@@ -188,8 +189,8 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   plus an estimated breakdown of the next request by system prompt, skills catalogue, MCP note,
   tool schemas, user messages, assistant replies, tool calls, tool results and harness notes),
   `/copy [last|all|thinking]`, `/select` (mouse selection mode), `/plugins [name [on|off]]`
-  (opens settings on the plugin rows, or toggles a plugin directly), `/image <path>` (attach an
-  image), `/compact` (summarize the transcript), `/undo`, `/rewind N`, `/checkpoints`, `/branch`
+  (opens settings on the plugin rows, or toggles a plugin directly), `/compact` (summarize the
+  transcript), `/undo`, `/rewind N`, `/checkpoints`, `/branch`
   (fork the session), `/find [text]`, `/export [md|html|json] [path]`, `/theme [dark|light]`,
   `/plan <task>` (plan only), `/new`, `/help`, `/quit`.
 - Anything not starting with `/` is sent to the model as the next message of the same session.
