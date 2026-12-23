@@ -299,7 +299,7 @@ fn run_screenshot(cfg: freehand.config.Config, p: freehand.agent.Paths, turn: u6
     if !exists(path) { return freehand.bash.ToolOut { text: "screenshot failed: file was not created", exit_code: 1 } }
     let d = freehand.image.dims(path)
     let dim_txt = if d.is_empty() { "" } else { " (${d})" }
-    freehand.bash.ToolOut { text: "Screenshot saved: ${path}${dim_txt}\n[image #1: ${path}]" }
+    freehand.bash.ToolOut { text: "Screenshot saved: ${path}${dim_txt}\n[image #1: ${path}]", exit_code: 0 }
 }
 
 fn clip_title(text: str, max_chars: u64) -> str {
@@ -414,7 +414,7 @@ fn task_send(p: freehand.agent.Paths, arguments: str) -> freehand.bash.ToolOut n
     }
     let cur = freehand.sessions.read_text_opt("${dir}/steer.txt") ?? ""
     write_quiet("${dir}/steer.txt", "${cur}${mut_msg.trim()}\n")
-    freehand.bash.ToolOut { text: "Steering queued for subagent ${subagent_id(dir)}: ${mut_msg.trim()}" }
+    freehand.bash.ToolOut { text: "Steering queued for subagent ${subagent_id(dir)}: ${mut_msg.trim()}", exit_code: 0 }
 }
 
 fn task_wait(p: freehand.agent.Paths, arguments: str) -> freehand.bash.ToolOut needs { std.sys.Fs, std.sys.Clock } {
@@ -431,7 +431,7 @@ fn task_wait(p: freehand.agent.Paths, arguments: str) -> freehand.bash.ToolOut n
             .Some(code) => {
                 let result = freehand.sessions.read_text_opt("${dir}/result.md") ?? ""
                 if code == 0 {
-                    return freehand.bash.ToolOut { text: "Subagent ${subagent_id(dir)} finished:\n${result}" }
+                    return freehand.bash.ToolOut { text: "Subagent ${subagent_id(dir)} finished:\n${result}", exit_code: 0 }
                 } else {
                     let log = freehand.sessions.read_text_opt("${dir}/log/run.log") ?? ""
                     return freehand.bash.ToolOut { text: "Subagent ${subagent_id(dir)} failed (exit ${code}):\n${clip_title(log, 2000)}", exit_code: code }
@@ -441,7 +441,7 @@ fn task_wait(p: freehand.agent.Paths, arguments: str) -> freehand.bash.ToolOut n
         }
         let elapsed = (std.sys.Clock.now() - start) / 1_000_000_000
         if elapsed >= timeout_s {
-            return freehand.bash.ToolOut { text: "task_wait: timed out after ${timeout_s}s; subagent ${subagent_id(dir)} is still running at ${dir}" }
+            return freehand.bash.ToolOut { text: "task_wait: timed out after ${timeout_s}s; subagent ${subagent_id(dir)} is still running at ${dir}", exit_code: 0 }
         }
         std.time.sleep(std.time.Duration { ns: 100_000_000 })
     }
@@ -458,7 +458,7 @@ fn task_status(p: freehand.agent.Paths, arguments: str) -> freehand.bash.ToolOut
         .Some(code) => {
             let result = freehand.sessions.read_text_opt("${dir}/result.md") ?? ""
             if code == 0 {
-                return freehand.bash.ToolOut { text: "Subagent ${subagent_id(dir)} finished:\n${result}" }
+                return freehand.bash.ToolOut { text: "Subagent ${subagent_id(dir)} finished:\n${result}", exit_code: 0 }
             }
             let log = freehand.sessions.read_text_opt("${dir}/log/run.log") ?? ""
             return freehand.bash.ToolOut { text: "Subagent ${subagent_id(dir)} failed (exit ${code}):\n${clip_title(log, 1500)}", exit_code: code }
@@ -469,7 +469,7 @@ fn task_status(p: freehand.agent.Paths, arguments: str) -> freehand.bash.ToolOut
     let latest = if msgs.len() > 0 { clip_title(msgs[msgs.len() - 1].content.clone() ?? "(tool call)", 400) } else { "(starting)" }
     let pid = freehand.sessions.read_text_opt("${dir}/pid") ?? ""
     let pid_txt = if pid.trim().is_empty() { "" } else { " · pid ${pid.trim()}" }
-    freehand.bash.ToolOut { text: "Subagent ${subagent_id(dir)} is running${pid_txt} · ${msgs.len()} messages\nlatest: ${latest}\nsession: ${dir}" }
+    freehand.bash.ToolOut { text: "Subagent ${subagent_id(dir)} is running${pid_txt} · ${msgs.len()} messages\nlatest: ${latest}\nsession: ${dir}", exit_code: 0 }
 }
 
 fn task_kill(p: freehand.agent.Paths, arguments: str) -> freehand.bash.ToolOut needs { std.sys.Fs, std.sys.Process } {
@@ -482,7 +482,7 @@ fn task_kill(p: freehand.agent.Paths, arguments: str) -> freehand.bash.ToolOut n
     }
     let cmd = "kill -TERM ${pid.trim()} 2>/dev/null || true"
     let out = freehand.bash.run(cmd, 10, ".", 2000, "${dir}/kill_log.txt")
-    freehand.bash.ToolOut { text: "Sent TERM to subagent ${subagent_id(dir)} (pid ${pid.trim()})", exit_code: out.exit_code }
+    freehand.bash.ToolOut { text: "Sent TERM to subagent ${subagent_id(dir)} (pid ${pid.trim()})", exit_code: if out.exit_code == 0 { 0 } else { 1 } }
 }
 
 fn run_mcp_tool(cfg: freehand.config.Config, p: freehand.agent.Paths, name: str, arguments: str, turn: u64, k: u64) -> freehand.bash.ToolOut needs { std.sys.Process, std.sys.Fs } {
@@ -816,7 +816,7 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
                 reporter.tool_end(summary, out.text)
                 mut_result = out
             } else {
-                mut_result = freehand.bash.ToolOut { text: "unknown tool $name (enabled tools: ${enabled_tool_names(cfg)})" }
+                mut_result = freehand.bash.ToolOut { text: "unknown tool $name (enabled tools: ${enabled_tool_names(cfg)})", exit_code: 1 }
             }
             let result = mut_result
             let post = run_hooks(cfg, p, "post_tool", name, hook_cmd, result.exit_code, "t${turn}_c${k}")

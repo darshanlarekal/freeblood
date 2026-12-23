@@ -65,6 +65,28 @@ pub struct Entry {
     pub streaming: bool = false,
 }
 
+/// A saved transcript view, kept while the user steps into a subagent session so Esc
+/// returns to exactly where they were (entries, scroll anchor, status, activity).
+struct SavedView {
+    session: str,
+    entries: Vec<Entry>,
+    scroll_up: u64,
+    top_entry: i64,
+    top_off: u64,
+    status: str,
+    viewing_sub: str,
+    tool_cmd: str,
+    tool_started_ns: u64,
+}
+
+/// A worker event for a session the user is not currently looking at.
+struct BufferedEv {
+    session: str,
+    kind: u8,
+    text: str,
+    extra: str,
+}
+
 /// One large pasted block kept out of the input line and shown as a chip until sent.
 struct PasteItem {
     text: str,
@@ -171,6 +193,12 @@ pub struct App {
     viewing_sub: str = "",
     /// Sessions to return to when leaving subagent views (click-through nesting).
     session_stack: Vec<str> = [],
+    /// Saved transcript views for each subagent view on the stack.
+    saved_views: Vec<SavedView> = [],
+    /// Worker events for another session, replayed when the user returns to it.
+    buffered_events: Vec<BufferedEv> = [],
+    /// The session dir of the job currently running ("" when idle).
+    job_session: str = "",
     sub_refresh_ns: u64 = 0,
     sub_msg_count: u64 = 0,
     sub_was_running: bool = false,
@@ -320,6 +348,7 @@ pub fn App.on_worker(mut a: App, ev: freehand.events.Event, now_ns: u64) {
                 if !dup { a.add(Kind.Assistant, ev.text, "") }
             }
             a.busy = false
+            a.job_session = ""
             a.status = ""
         },
         EV_TURN_FAILED => {
@@ -327,10 +356,12 @@ pub fn App.on_worker(mut a: App, ev: freehand.events.Event, now_ns: u64) {
             end_assistant_stream(mut a)
             a.add(Kind.Error, "error: ${ev.text}", "")
             a.busy = false
+            a.job_session = ""
             a.status = ""
         },
         EV_MODELS => {
             a.busy = false
+            a.job_session = ""
             a.fetching = false
             a.status = ""
             let ids = split_lines(ev.text)
@@ -820,7 +851,7 @@ fn conv_height(a: App, w: u64, h: u64) -> u64 {
     let menu_h = menu_height(a)
     let help_h = help_height(a, w, h)
     let below_h: u64 = if menu_h > 0 { menu_h } else if help_h > 0 { help_h } else { 1 }
-    let activity_rows: u64 = if a.busy {
+    let activity_rows: u64 = if view_busy(a) {
         if a.tool_cmd.len() > 0 { 2 } else { 1 }
     } else { 0 }
     let stage_rows: u64 = if a.slam is .Some(_) { freehand.fx.STAGE_ROWS } else { 0 }
@@ -1864,19 +1895,11 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
             }
 
             if code == terminal.KEY_ENTER {
-                if a.busy {
-                    a.status = "still working — wait for the turn to finish"
-                    return Act.Stay
-                }
                 let line = a.input.trim().clone()
-                if line.is_empty() && a.pastes.len() == 0 { return Act.Stay }
-                if line.starts_with("/") && a.pastes.len() == 0 {
-                    a.input = ""
-                    a.cursor = 0
-                    a.menu_index = 0
-                    return slash(mut a, line)
-                }
+                // Viewing a running subagent: typing queues steering guidance, even while the
+                // parent turn is still running (e.g. blocked in task_wait).
                 if !a.viewing_sub.is_empty() && a.sub_was_running {
+                    if line.is_empty() && a.pastes.len() == 0 { return Act.Stay }
                     let shown = display_prompt(line, a.pastes)
                     let msg = expand_prompt(line, a.pastes, a.images)
                     a.add(Kind.User, shown, "")
@@ -1888,6 +1911,21 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                     a.images.clear()
                     a.scroll_up = 0
                     return Act.Stay
+                }
+                if a.busy && !a.job_session.is_empty() && a.job_session != a.session {
+                    a.status = "the main turn is still running — wait for it, or Esc back"
+                    return Act.Stay
+                }
+                if view_busy(a) {
+                    a.status = "still working — wait for the turn to finish"
+                    return Act.Stay
+                }
+                if line.is_empty() && a.pastes.len() == 0 { return Act.Stay }
+                if line.starts_with("/") && a.pastes.len() == 0 {
+                    a.input = ""
+                    a.cursor = 0
+                    a.menu_index = 0
+                    return slash(mut a, line)
                 }
                 let full = expand_prompt(line, a.pastes, a.images)
                 let shown = display_prompt(line, a.pastes)
@@ -2765,7 +2803,9 @@ fn paint_input(mut g: terminal.Grid, a: App, y: u64) {
     if a.input.is_empty() {
         let hint: str = if a.pastes.len() > 0 {
             "Add a message for the pasted content (Enter sends it as is)"
-        } else if a.busy {
+        } else if !a.viewing_sub.is_empty() && a.sub_was_running {
+            "Type to steer the running subagent · Esc returns to the main chat"
+        } else if view_busy(a) {
             "Write to the model; it reads this before its next step"
         } else {
             "Ask anything · / commands · @ files"
@@ -3241,7 +3281,7 @@ fn paint_footer(mut g: terminal.Grid, a: App, y: u64, w: u64, now_ns: u64) {
     let flash = !a.status.is_empty()
     let hint: str = if flash {
         a.status.clone()
-    } else if a.busy {
+    } else if view_busy(a) {
         ""
     } else if a.select_mode {
         "select mode · drag to copy · F2 restores mouse"
@@ -3394,6 +3434,81 @@ fn cycle_reasoning(mut a: App) {
 }
 
 /// A left click on the transcript: clicking a thinking block toggles whether it is expanded.
+/// True when the *current view* has a job running (a parent turn running while we look at a
+/// subagent does not make the subagent view busy).
+fn view_busy(a: App) -> bool {
+    a.busy && (a.job_session.is_empty() || a.job_session == a.session)
+}
+
+fn copy_entries(src: Vec<Entry>) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for e in src {
+        out.push(Entry { kind: e.kind, text: e.text.clone(), extra: e.extra.clone(), expanded: e.expanded, streaming: e.streaming })
+    }
+    out
+}
+
+/// The entry index and offset of the top visible transcript line (for restoring scroll).
+fn current_top(a: App) -> (i64, u64) {
+    let w = a.cols
+    let h = a.rows
+    if w < 36 || h < 10 { return (-1, 0) }
+    let content_w = if w > 2 { w - 2 } else { 1 }
+    let conv_h = conv_height(a, w, h)
+    let lines = build_lines(a, content_w)
+    let total = lines.len()
+    let max_scroll = if total > conv_h { total - conv_h } else { 0 }
+    let scroll = std.num.min(a.scroll_up, max_scroll)
+    let start = if total > conv_h { total - conv_h - scroll } else { 0 }
+    if start >= total { return (-1, 0) }
+    let e = lines[start].entry
+    let mut_off: u64 = 0
+    let mut_j = start
+    loop {
+        if mut_j == 0 { break }
+        if lines[mut_j - 1].entry != e { break }
+        mut_off += 1
+        mut_j -= 1
+    }
+    (e, mut_off)
+}
+
+/// Scrolls the transcript so `top_entry` (plus `top_off` lines into it) is at the top again.
+fn restore_top(mut a: App, top_entry: i64, top_off: u64) {
+    let w = a.cols
+    let h = a.rows
+    a.scroll_up = 0
+    if w < 36 || h < 10 || top_entry < 0 { return }
+    let content_w = if w > 2 { w - 2 } else { 1 }
+    let conv_h = conv_height(a, w, h)
+    let lines = build_lines(a, content_w)
+    let total = lines.len()
+    if total <= conv_h { return }
+    let first_idx: u64 = for j in 0..total {
+        if lines[j].entry == top_entry { break j }
+    } else { total }
+    if first_idx >= total { return }
+    let start = std.num.min(first_idx + top_off, total - 1)
+    a.scroll_up = if start + conv_h >= total { 0 } else { total - conv_h - start }
+}
+
+/// Replays buffered events for `session` through on_worker, keeping the rest buffered.
+fn replay_buffered(mut a: App, session: str, now_ns: u64) {
+    let kept: Vec<BufferedEv> = []
+    for i in 0..a.buffered_events.len() {
+        let b_session = a.buffered_events[i].session.clone()
+        let b_kind = a.buffered_events[i].kind
+        let b_text = a.buffered_events[i].text.clone()
+        let b_extra = a.buffered_events[i].extra.clone()
+        if b_session == session {
+            a.on_worker(freehand.events.Event { kind: b_kind, text: b_text.clone(), extra: b_extra.clone() }, now_ns)
+        } else {
+            kept.push(BufferedEv { session: b_session.clone(), kind: b_kind, text: b_text.clone(), extra: b_extra.clone() })
+        }
+    }
+    a.buffered_events = move kept
+}
+
 /// True while the subagent process in `dir` is still running (pid present, no exit code yet).
 fn subagent_running(dir: str) -> bool needs { std.sys.Fs } {
     let pid = freehand.sessions.read_text_opt("${dir}/pid") ?? ""
@@ -3433,7 +3548,7 @@ fn click_at(mut a: App, row: u32) {
     let menu_h = menu_height(a)
     let help_h = help_height(a, w, h)
     let below_h: u64 = if menu_h > 0 { menu_h } else if help_h > 0 { help_h } else { 1 }
-    let activity_rows: u64 = if a.busy {
+    let activity_rows: u64 = if view_busy(a) {
         if a.tool_cmd.len() > 0 { 2 } else { 1 }
     } else {
         0
@@ -4034,7 +4149,7 @@ pub fn paint(mut g: terminal.Grid, a: App, now_ns: u64) {
     let menu_h = menu_height(a)
     let help_h = help_height(a, w, h)
     let below_h: u64 = if menu_h > 0 { menu_h } else if help_h > 0 { help_h } else { 1 }
-    let activity_rows: u64 = if a.busy {
+    let activity_rows: u64 = if view_busy(a) {
         if a.tool_cmd.len() > 0 { 2 } else { 1 }
     } else {
         0
@@ -4070,7 +4185,7 @@ pub fn paint(mut g: terminal.Grid, a: App, now_ns: u64) {
 
     // Bottom block.
     let mut_y = conv_h
-    if a.busy {
+    if view_busy(a) {
         paint_activity(mut g, a, mut_y, w, now_ns)
         mut_y += activity_rows
     }
@@ -4409,6 +4524,12 @@ fn new_session(mut a: App) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fail
     a.session = fresh.clone()
     let _ok: bool = try { std.sys.write_text("${freehand.home_root()}/last-session", fresh)?; true } catch { std.sys.IoError { .. } => false }
     a.cfg.session_id = "ses_${std.text.fmt_hex_u64(std.sys.Clock.now(), 16)}"
+    a.viewing_sub = ""
+    a.session_stack.truncate(0)
+    a.saved_views.truncate(0)
+    a.buffered_events.truncate(0)
+    a.tool_cmd = ""
+    a.tool_started_ns = 0
     a.entries.clear()
     a.pastes.clear()
     a.images.clear()
@@ -4617,7 +4738,19 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
         while !quit && host.is_tty() {
             loop {
                 match rx_ch.try_recv() {
-                    .Ok(ev) => { app.on_worker(ev, host.now()); dirty = true },
+                    .Ok(ev) => {
+                        if app.busy && !app.job_session.is_empty() && app.job_session != app.session {
+                            app.buffered_events.push(BufferedEv {
+                                session: app.job_session.clone(),
+                                kind: ev.kind,
+                                text: ev.text.clone(),
+                                extra: ev.extra.clone(),
+                            })
+                        } else {
+                            app.on_worker(ev, host.now())
+                        }
+                        dirty = true
+                    },
                     .Err(_) => break,
                 }
             }
@@ -4693,6 +4826,7 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                 app.need_compact = false
                 if !app.busy {
                     app.busy = true
+                    app.job_session = app.session.clone()
                     app.compacting = true
                     app.started_ns = std.sys.Clock.now()
                     let key = freehand.api_key(app.cfg)
@@ -4731,9 +4865,24 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                 let has_res = freehand.sessions.read_text_opt("${target}/result.md") is .Some(_)
                 let has_pid = !(freehand.sessions.read_text_opt("${target}/pid") ?? "").trim().is_empty()
                 if target != app.session && (has_tr || has_res || has_pid) {
+                    let (top_entry, top_off) = current_top(app)
+                    app.saved_views.push(SavedView {
+                        session: app.session.clone(),
+                        entries: copy_entries(app.entries),
+                        scroll_up: app.scroll_up,
+                        top_entry: top_entry,
+                        top_off: top_off,
+                        status: app.status.clone(),
+                        viewing_sub: app.viewing_sub.clone(),
+                        tool_cmd: app.tool_cmd.clone(),
+                        tool_started_ns: app.tool_started_ns,
+                    })
                     app.session_stack.push(app.session.clone())
+                    app.tool_cmd = ""
+                    app.tool_started_ns = 0
                     match (try resume_session(mut app, target.clone(), false)) {
                         .Ok(_) => {
+                            replay_buffered(mut app, target.clone(), host.now())
                             app.viewing_sub = target.clone()
                             app.sub_refresh_ns = host.now()
                             let sub_msgs = freehand.sessions.transcript(target)
@@ -4748,6 +4897,7 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                         },
                         .Err(freehand.agent.Stop { message }) => {
                             app.session_stack.truncate(app.session_stack.len() - 1)
+                            app.saved_views.truncate(app.saved_views.len() - 1)
                             app.add(Kind.Error, message, "")
                         },
                     }
@@ -4759,12 +4909,33 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                 if app.session_stack.len() > 0 {
                     let parent = app.session_stack[app.session_stack.len() - 1].clone()
                     app.session_stack.truncate(app.session_stack.len() - 1)
-                    match (try resume_session(mut app, parent.clone(), false)) {
-                        .Ok(_) => {},
-                        .Err(freehand.agent.Stop { message }) => { app.add(Kind.Error, message, "") },
+                    if app.saved_views.len() > 0 {
+                        let si = app.saved_views.len() - 1
+                        let sv_entries = copy_entries(app.saved_views[si].entries)
+                        let sv_top = app.saved_views[si].top_entry
+                        let sv_off = app.saved_views[si].top_off
+                        let sv_view = app.saved_views[si].viewing_sub.clone()
+                        let sv_cmd = app.saved_views[si].tool_cmd.clone()
+                        let sv_started = app.saved_views[si].tool_started_ns
+                        app.saved_views.truncate(si)
+                        app.session = parent.clone()
+                        app.entries = move sv_entries
+                        app.viewing_sub = sv_view
+                        app.tool_cmd = sv_cmd
+                        app.tool_started_ns = sv_started
+                        // Replay what the running turn did while we were away, then put the
+                        // viewport back on the entry the user was looking at before clicking.
+                        replay_buffered(mut app, parent.clone(), host.now())
+                        restore_top(mut app, sv_top, sv_off)
+                        app.status = "back to the previous session"
+                    } else {
+                        match (try resume_session(mut app, parent.clone(), false)) {
+                            .Ok(_) => {},
+                            .Err(freehand.agent.Stop { message }) => { app.add(Kind.Error, message, "") },
+                        }
+                        app.viewing_sub = if parent.contains("/subagents/") { parent.clone() } else { "" }
+                        app.status = "back to the previous session"
                     }
-                    app.viewing_sub = if parent.contains("/subagents/") { parent.clone() } else { "" }
-                    app.status = "back to the previous session"
                     dirty = true
                 }
             }
@@ -4850,6 +5021,8 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                     .Ok(_) => {
                         app.viewing_sub = ""
                         app.session_stack.truncate(0)
+                        app.saved_views.truncate(0)
+                        app.buffered_events.truncate(0)
                     },
                     .Err(freehand.agent.Stop { message }) => {
                         app.add(Kind.Error, message, "")
@@ -4895,6 +5068,7 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
             if app.pending_prompt is .Some(prompt) {
                 let p = prompt.clone()
                 app.pending_prompt = Option<str>.None
+                app.job_session = app.session.clone()
                 app.started_ns = std.sys.Clock.now()
                 app.cfg = freehand.web.prepare(app.cfg)
                 app.cfg.context_extra = freehand.context.build(app.cfg)
@@ -4978,7 +5152,7 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
             let now2 = host.now()
             let tick_dl: u64 = if slam_live {
                 now2 + 16_000_000
-            } else if app.busy {
+            } else if view_busy(app) {
                 now2 + 33_000_000
             } else if !app.viewing_sub.is_empty() {
                 now2 + 400_000_000
@@ -5020,7 +5194,7 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
             }
             // Live subagent view: reload the subagent's transcript as it grows, and notice when
             // the process finishes so the status line switches from steering to prompting.
-            if !app.viewing_sub.is_empty() && !app.busy && host.now() - app.sub_refresh_ns > 400_000_000 {
+            if !app.viewing_sub.is_empty() && !view_busy(app) && host.now() - app.sub_refresh_ns > 400_000_000 {
                 app.sub_refresh_ns = host.now()
                 let sub_dir = app.viewing_sub.clone()
                 let sub_msgs = freehand.sessions.transcript(sub_dir)
@@ -5183,6 +5357,52 @@ test "Enter steers a running subagent and Esc returns to the parent" {
     let act = b.on_key(enter, "", 0)
     assert act is Act.Turn
     assert b.pending_steer is .None
+}
+
+
+test "view_busy only counts jobs for the session being viewed" {
+    let a = App.new("/main", freehand.config.Config {}, freehand.config.Config {})
+    a.busy = true
+    a.job_session = "/main"
+    assert view_busy(a)
+    a.viewing_sub = "/main/subagents/sub_1"
+    a.session = "/main/subagents/sub_1"
+    assert !view_busy(a)
+    a.job_session = "/main/subagents/sub_1"
+    assert view_busy(a)
+}
+
+test "restoring a view keeps the entry that was at the top in view" {
+    let a = App.new("/main", freehand.config.Config {}, freehand.config.Config {})
+    a.cols = 60
+    a.rows = 12
+    for i in 0..20 {
+        a.add(Kind.User, "prompt number ${i}", "")
+        a.add(Kind.Assistant, "answer number ${i}", "")
+    }
+    a.scroll_up = 12
+    let (top_e, top_off) = current_top(a)
+    assert top_e >= 0
+    // the running turn appends new entries while the user is in a subagent view
+    for i in 0..4 {
+        a.add(Kind.ToolOut, "↳ later output ${i}", "body")
+    }
+    restore_top(mut a, top_e, top_off)
+    let (after_e, _) = current_top(a)
+    assert after_e == top_e
+}
+
+test "buffered events replay only for the session they belong to" {
+    let a = App.new("/main", freehand.config.Config {}, freehand.config.Config {})
+    a.buffered_events.push(BufferedEv { session: "/main", kind: freehand.events.TOOL_START, text: "$ echo hi", extra: "" })
+    a.buffered_events.push(BufferedEv { session: "/other", kind: freehand.events.NOTICE, text: "other notice", extra: "" })
+    replay_buffered(mut a, "/main", 0)
+    assert a.entries.len() == 1
+    assert a.entries[0].text == "  $ echo hi"
+    assert a.buffered_events.len() == 1
+    assert a.buffered_events[0].session == "/other"
+    replay_buffered(mut a, "/main", 0)
+    assert a.entries.len() == 1
 }
 
 test "session formatting helpers" {

@@ -93,8 +93,10 @@ Under `$FHB_HOME/sessions/<id>/` (default `~/.fhb/sessions/`):
   model call), checks it with **`task_status`** (running/finished plus the latest transcript
   snippet), waits for its final reply with **`task_wait`** and stops it with **`task_kill`**.
   In the TUI, clicking a subagent transcript entry switches the view to that subagent's session:
-  the transcript refreshes live, typing queues steering while it runs (a finished subagent can be
-  prompted directly), and Esc or `/back` returns to the parent session.
+  the transcript refreshes live, typing queues steering while it runs (even while the main turn
+  is still busy in `task_wait`; a finished subagent can be prompted directly), and Esc or `/back`
+  returns to the parent session at the same scroll position, replaying the events the main turn
+  produced while you were away.
 
 MCP servers are used through `bash`: the `<mcp>` block lists server names and the
 `fhb mcp list | tools <server> | call <server> <tool> '<json>'` commands, so no MCP tool schema

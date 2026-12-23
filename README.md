@@ -159,8 +159,11 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   with `task_send` (inject a steering message before its next model call), watches it with
   `task_status`/`task_wait` and can stop it with `task_kill`. In the TUI, **clicking a subagent
   entry switches the view to that subagent's session** — its transcript refreshes live while it
-  runs, typing queues steering guidance (instead of starting a competing turn), and once it
-  finishes you can keep prompting it directly; **Esc** (or `/back`) returns to the parent session.
+  runs, typing queues steering guidance (instead of starting a competing turn — this works even
+  while the main turn is still running), and once it finishes you can keep prompting it directly;
+  **Esc** (or `/back`) returns to the parent session **at the exact place you left it** (same
+  scroll position, your prompt and the subagent entry in view), replaying anything the main turn
+  produced while you were away.
   Subagent sessions live under `<session>/subagents/sub_<id>/` with their own transcript, usage
   and `log/run.log`.
 - **Copying & selecting:** `Ctrl+Y` or `/copy` copies the last assistant reply to the clipboard
