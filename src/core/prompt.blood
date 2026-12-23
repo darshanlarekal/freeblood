@@ -12,11 +12,27 @@ Your editable context is stored in {transcript_path}. The framework writes it af
 
 After each turn the framework appends one line with the turn number, the current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where."#
 
+/// Extra instructions for a subagent session: it works alone and reports back to its parent.
+pub const SUBAGENT: str = r#"You are a subagent: a parent agent started this session in the background to handle one self-contained task. Nobody is watching this conversation and nobody will answer questions, so make reasonable decisions and carry the task through to the end. Your final reply is delivered back to the parent agent as a report: finish with a concise summary of what you did, what you found and any files you changed."#;
+
 /// `BASE` with the placeholders filled in for one session.
 pub fn render(transcript_path: str) -> str {
     BASE
         .replace("{transcript_path}", transcript_path)
         .replace("{image_part}", "an image part")
+}
+
+/// The system prompt for a subagent session: the base prompt plus the subagent section.
+pub fn render_subagent(transcript_path: str) -> str {
+    "${render(transcript_path)}\n\n${SUBAGENT}"
+}
+
+test "subagent prompt adds the report-back instructions" {
+    let text = render_subagent("/sessions/s1/subagents/sub_1/transcript.json")
+    assert text.contains("/sessions/s1/subagents/sub_1/transcript.json")
+    assert text.contains("You are a subagent")
+    assert text.contains("delivered back to the parent")
+    assert !text.contains("{transcript_path}")
 }
 
 test "render names the transcript and drops the image placeholder" {

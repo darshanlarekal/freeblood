@@ -465,6 +465,7 @@ fn run(args: Cli) -> u8
         std.sys.IoError { .. } => Option<str>.None,
     }
     cfg.self_cmd = exe ?? "fhb"
+    if cfg.context_window == 0 { cfg.context_window = freehand.presets.model_context_window(cfg.model) }
     cfg.context_extra = freehand.context.build(cfg)
     // A key stored globally still applies to an existing session, which never stores one itself.
     if cfg.api_key.is_empty() && !global.api_key.is_empty() {

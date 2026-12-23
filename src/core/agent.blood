@@ -352,6 +352,55 @@ fn read_exit_code(dir: str) -> Option<i64> needs { std.sys.Fs } {
     Option<i64>.Some(code.to_i64())
 }
 
+/// Names of pending subagent report files, sorted oldest first (ids embed the start clock).
+fn report_names(session: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list("${session}/reports") catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if e.kind is .File && !e.name.ends_with(".tmp") { out.push(e.name.clone()) }
+    }
+    // insertion sort by the numeric sub_<clock> id
+    let sorted: Vec<str> = []
+    for n in out {
+        let placed = false
+        let next: Vec<str> = []
+        for s in sorted {
+            if !placed && report_order(n) < report_order(s) {
+                next.push(n.clone())
+                placed = true
+            }
+            next.push(s.clone())
+        }
+        if !placed { next.push(n.clone()) }
+        sorted = move next
+    }
+    sorted
+}
+
+fn report_order(name: str) -> u64 {
+    let n = name.trim().clone()
+    let s: str = if n.starts_with("sub_") { n[4..].clone() } else { n.clone() }
+    let e: u64 = s.find(".") catch { std.NotFound { .. } => s.len() }
+    std.num.parse_u64(s[0..e]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+/// Reads and removes every pending subagent report for `session` (oldest first).
+pub fn drain_reports(session: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for n in report_names(session) {
+        let path = "${session}/reports/${n}"
+        let text = freehand.sessions.read_text_opt(path) ?? ""
+        let _ok: bool = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !text.trim().is_empty() { out.push(text.trim().clone()) }
+    }
+    out
+}
+
 /// Starts a subagent in the background. Returns (session dir, ToolOut).
 fn task_start(cfg: freehand.config.Config, p: freehand.agent.Paths, arguments: str, turn: u64, k: u64) -> (str, freehand.bash.ToolOut) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let prompt = tool_arg(arguments, "prompt")
@@ -386,11 +435,17 @@ fn task_start(cfg: freehand.config.Config, p: freehand.agent.Paths, arguments: s
     let log = "${subdir}/log/run.log"
     let pid_path = "${subdir}/pid"
     let exit_path = "${subdir}/exit_code"
-    let script = "( ${sub_cmd} > ${shell_quote(log)} 2>&1; echo $$? > ${shell_quote(exit_path)} ) >/dev/null 2>&1 & echo $$! > ${shell_quote(pid_path)}; echo started"
-    let out = freehand.bash.run(script, 15, cfg.workdir, 2000, "${p.outputs}/task_${turn}_${k}.txt")
     let id = subagent_id(subdir)
+    // When the subagent exits, drop a report into <parent>/reports/<id>.md (atomically, via a
+    // temp file): the parent's agent loop picks it up and feeds it to the model automatically.
+    let report_dir = "${p.session}/reports"
+    let report = "${report_dir}/${id}.md"
+    let report_tmp = "${report}.tmp"
+    let result_path = "${subdir}/result.md"
+    let script = "( ${sub_cmd} > ${shell_quote(log)} 2>&1; code=$$?; echo $$code > ${shell_quote(exit_path)}; mkdir -p ${shell_quote(report_dir)}; { printf 'subagent: %s\\nexit: %s\\nresult:\\n' ${shell_quote(subdir)} \"$$code\"; if [ -s ${shell_quote(result_path)} ]; then cat ${shell_quote(result_path)}; else tail -n 20 ${shell_quote(log)}; fi; } > ${shell_quote(report_tmp)}; mv ${shell_quote(report_tmp)} ${shell_quote(report)} ) >/dev/null 2>&1 & echo $$! > ${shell_quote(pid_path)}; echo started"
+    let out = freehand.bash.run(script, 15, cfg.workdir, 2000, "${p.outputs}/task_${turn}_${k}.txt")
     let text = if out.exit_code == 0 {
-        "Subagent started: ${subdir}\n[subagent: ${subdir}]\nUse task_wait/task_status/task_send/task_kill with session \"${subdir}\" (id ${id})."
+        "Subagent started: ${subdir}\n[subagent: ${subdir}]\nIt runs in the background and reports back automatically when it finishes — no need to wait or poll. Use task_send to steer it, task_status to check progress, task_kill to stop it."
     } else {
         "task: could not start subagent: ${out.text}"
     }
@@ -415,36 +470,6 @@ fn task_send(p: freehand.agent.Paths, arguments: str) -> freehand.bash.ToolOut n
     let cur = freehand.sessions.read_text_opt("${dir}/steer.txt") ?? ""
     write_quiet("${dir}/steer.txt", "${cur}${mut_msg.trim()}\n")
     freehand.bash.ToolOut { text: "Steering queued for subagent ${subagent_id(dir)}: ${mut_msg.trim()}", exit_code: 0 }
-}
-
-fn task_wait(p: freehand.agent.Paths, arguments: str) -> freehand.bash.ToolOut needs { std.sys.Fs, std.sys.Clock } {
-    let given = tool_arg(arguments, "session")
-    if given.is_empty() { return freehand.bash.ToolOut { text: "task_wait: session is required", exit_code: 1 } }
-    let dir = resolve_subagent(p.session, given)
-    if !file_exists("${dir}") {
-        return freehand.bash.ToolOut { text: "task_wait: unknown subagent '$given'", exit_code: 1 }
-    }
-    let timeout_s = tool_u64(arguments, "timeout_s", 300)
-    let start = std.sys.Clock.now()
-    loop {
-        match read_exit_code(dir) {
-            .Some(code) => {
-                let result = freehand.sessions.read_text_opt("${dir}/result.md") ?? ""
-                if code == 0 {
-                    return freehand.bash.ToolOut { text: "Subagent ${subagent_id(dir)} finished:\n${result}", exit_code: 0 }
-                } else {
-                    let log = freehand.sessions.read_text_opt("${dir}/log/run.log") ?? ""
-                    return freehand.bash.ToolOut { text: "Subagent ${subagent_id(dir)} failed (exit ${code}):\n${clip_title(log, 2000)}", exit_code: code }
-                }
-            },
-            .None => {},
-        }
-        let elapsed = (std.sys.Clock.now() - start) / 1_000_000_000
-        if elapsed >= timeout_s {
-            return freehand.bash.ToolOut { text: "task_wait: timed out after ${timeout_s}s; subagent ${subagent_id(dir)} is still running at ${dir}", exit_code: 0 }
-        }
-        std.time.sleep(std.time.Duration { ns: 100_000_000 })
-    }
 }
 
 fn task_status(p: freehand.agent.Paths, arguments: str) -> freehand.bash.ToolOut needs { std.sys.Fs } {
@@ -522,7 +547,13 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
     } else if exists(p.prompt_md) {
         read_or_stop(p.prompt_md)?
     } else {
-        let fresh = freehand.prompt.render(p.transcript)
+        // A subagent session (parent.txt present) gets the subagent instructions too.
+        let is_subagent = !(freehand.sessions.read_text_opt("${p.session}/parent.txt") ?? "").trim().is_empty()
+        let fresh = if is_subagent {
+            freehand.prompt.render_subagent(p.transcript)
+        } else {
+            freehand.prompt.render(p.transcript)
+        }
         write_or_stop(p.prompt_md, fresh)?
         fresh
     }
@@ -604,6 +635,20 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
             write_or_stop(p.transcript, last_written)?
             saved_len = messages.len()
             reporter.notice("received steering message")
+        }
+
+        // Subagent reports: finished subagents drop a file into <session>/reports; deliver each
+        // one to the model as a user message before the next call.
+        let reports = drain_reports(p.session)
+        for rep in reports {
+            messages.push(freehand.wire.Msg {
+                role: "user",
+                content: .Some("[subagent report]\n${rep}"),
+            })
+            last_written = std.json.encode(messages.clone())
+            write_or_stop(p.transcript, last_written)?
+            saved_len = messages.len()
+            reporter.notice("subagent report received")
         }
 
         // Context guard: warn once at 75%, auto-compact at compact_at_pct of the window.
@@ -784,13 +829,6 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
                 let summary = if out.exit_code == 0 { "started" } else { "failed" }
                 reporter.tool_end(summary, out.text)
                 mut_result = out
-            } else if name == "task_wait" && freehand.plugins.enabled(cfg, "agents") {
-                let sid = subagent_id(tool_arg(arguments, "session"))
-                reporter.tool_start("⚙ wait ${sid}")
-                let out = task_wait(p, arguments)
-                let summary = if out.exit_code == 0 { "done" } else { "failed" }
-                reporter.tool_end(summary, out.text)
-                mut_result = out
             } else if name == "task_send" && freehand.plugins.enabled(cfg, "agents") {
                 reporter.tool_start("⚙ steer ${subagent_id(tool_arg(arguments, "session"))}")
                 let out = task_send(p, arguments)
@@ -878,6 +916,12 @@ test "paths mirror the session layout" {
     assert p.transcript == "/home/u/.fhb/sessions/s1/transcript.json"
     assert p.outputs == "/home/u/.fhb/sessions/s1/log/outputs"
     assert p.result_md == "/home/u/.fhb/sessions/s1/result.md"
+}
+
+test "subagent report ids sort numerically" {
+    assert report_order("sub_123.md") == 123
+    assert report_order("sub_999.md") > report_order("sub_123.md")
+    assert report_order("sub_100000000000.md") > report_order("sub_999.md")
 }
 
 test "bash_args reads the command and per-call timeout" {

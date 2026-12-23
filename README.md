@@ -92,9 +92,9 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   # headings, bullets, quotes and fenced code blocks in the palette's colours instead of raw
   markers: headings with a coloured bar (blood red / amber / green), gold numbered-list
   markers, accent bullets, blue code on a dark band, fenced code with a `│` bar and accent
-  quote bars. Markdown tables render as aligned box-drawing grids (`┌─┬─┐ │ ├─┼─┤ └─┴─┘`)
-  with a bold header row, per-column alignment from the `:---:` separator and cell wrapping when
-  a table is wider than the transcript (inline styling works inside cells).
+  quote bars. Markdown tables render as thin ruled grids (OpenCode-style: blue bold header row,
+  a rule between every row, per-column alignment from the `:---:` separator, cell wrapping when a
+  table is wider than the transcript, inline styling inside cells).
 - **Links:** markdown links and `↗ URL` web_fetch lines are OSC 8 hyperlinks (underlined);
   hover underlines them in supporting terminals (kitty/ghostty/wezterm/foot) and
   **Ctrl+Click** opens the URL in your browser.
@@ -156,18 +156,23 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   `webp`) is saved under `$FHB_HOME/pastes/` and attached as a chip (Wayland `wl-paste`, X11
   `xclip`/`xsel`, macOS `pngpaste`); clipboard text is pasted as usual. The `screenshot` tool
   captures the screen and attaches it the same way.
-- **Subagents:** the `task` tool starts a separate `fhb` session in the same workdir with the same
-  provider/model and returns its session path immediately (`[subagent: path]`); the model guides it
-  with `task_send` (inject a steering message before its next model call), watches it with
-  `task_status`/`task_wait` and can stop it with `task_kill`. In the TUI, **clicking a subagent
-  entry switches the view to that subagent's session** — its transcript refreshes live while it
-  runs, typing queues steering guidance (instead of starting a competing turn — this works even
-  while the main turn is still running), and once it finishes you can keep prompting it directly;
-  **Esc** (or `/back`) returns to the parent session **at the exact place you left it** (same
-  scroll position, your prompt and the subagent entry in view), replaying anything the main turn
-  produced while you were away.
+- **Subagents** (the `agents` plugin): the `task` tool starts a separate `fhb` session in the same
+  workdir with the same provider/model and returns its session path immediately
+  (`[subagent: path]`). It runs in the background; **when it finishes its final reply is delivered
+  back to the main session automatically** as a `[subagent report]` message (the parent's loop
+  picks it up before its next model call, or the TUI starts a turn for it when idle) — there is
+  no wait/poll tool. The model can still guide it with `task_send` (inject a steering message
+  before its next model call), check progress with `task_status` and stop it with `task_kill`.
+  A subagent gets its own system prompt (the base prompt plus a subagent section: work
+  autonomously, nobody will answer questions, finish with a concise report for the parent).
+  In the TUI, **clicking a subagent entry switches the view to that subagent's session** — its
+  transcript refreshes live while it runs, typing queues steering guidance (instead of starting a
+  competing turn — this works even while the main turn is still running), and once it finishes
+  you can keep prompting it directly; **Esc** (or `/back`) returns to the parent session **at the
+  exact place you left it** (same scroll position, your prompt and the subagent entry in view),
+  replaying anything the main turn produced while you were away.
   Subagent sessions live under `<session>/subagents/sub_<id>/` with their own transcript, usage
-  and `log/run.log`.
+  and `log/run.log`; reports land in `<session>/reports/`.
 - **Copying & selecting:** `Ctrl+Y` or `/copy` copies the last assistant reply to the clipboard
   (OSC 52 — works over SSH and inside tmux/screen), `/copy all` copies the whole conversation and
   `/copy thinking` the last reasoning block. Terminals normally capture mouse drags while mouse
@@ -230,7 +235,7 @@ The settings panel toggles, saving to the session and global config immediately:
 | `plugin: mcp` | on / off | the `<mcp>` note listing configured MCP servers |
 | `plugin: web` | on / off | the `web_search` and `web_fetch` tools |
 | `plugin: vision` | on / off | image paste/vision attachments and the `screenshot` tool |
-| `plugin: agents` | on / off | the `task` subagent tools (`task`, `task_send`, `task_wait`, `task_status`, `task_kill`) |
+| `plugin: agents` | on / off | the subagent tools (`task`, `task_send`, `task_status`, `task_kill`) and subagent reports |
 | `plugin: meter` | on / off | the per-turn meter note appended to the transcript |
 
 **Reasoning level** is not in settings: `/reasoning [low|medium|high|max]` sets it (no argument
@@ -249,7 +254,7 @@ Same settings from the CLI: `--hide-thinking`, `--reasoning-effort low|medium|hi
 Everything the harness composes is a toggleable plugin (`src/core/plugins.blood`): **prompt** (system
 prompt), **bash** (the bash tool), **edit** (a second tool), **skills** (the skills catalogue),
 **mcp** (the MCP servers note), **web** (the `web_search` and `web_fetch` tools), **vision**
-(image attachments + `screenshot`), **agents** (the `task` subagent tool), **meter** (status
+(image attachments + `screenshot`), **agents** (the subagent tools and reports), **meter** (status
 note). Disable any in `/settings`, `--plugins`, or `config.json`; the request then carries
 only the enabled tools (and no system message if `prompt` is off; skills/MCP blocks are appended
 to the system message when enabled). Old configs holding the 4-plugin default (pre-skills/mcp), the 6-plugin

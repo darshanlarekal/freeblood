@@ -85,18 +85,22 @@ Under `$FHB_HOME/sessions/<id>/` (default `~/.fhb/sessions/`):
   Anthropic. Ctrl+V (or an empty bracketed paste) reads the clipboard directly: a clipboard image
   is saved under `$FHB_HOME/pastes/` and attached (wl-paste on Wayland, xclip/xsel on X11,
   pngpaste on macOS); text is pasted normally.
-- **`task`** — delegate a self-contained task to a subagent: a separate `fhb` session in the same
-  workdir with the same provider/model, started in the background under
+- **`task`** (the `agents` plugin) — delegate a self-contained task to a subagent: a separate
+  `fhb` session in the same workdir with the same provider/model, started in the background under
   `<session>/subagents/sub_<id>/` (own transcript, usage and `log/run.log`). The tool returns the
-  session path immediately with a `[subagent: path]` marker; the model then steers it with
-  **`task_send`** (queues a message that is injected as `[steering]` before the subagent's next
-  model call), checks it with **`task_status`** (running/finished plus the latest transcript
-  snippet), waits for its final reply with **`task_wait`** and stops it with **`task_kill`**.
+  session path immediately with a `[subagent: path]` marker. A subagent gets its own system prompt
+  (the base prompt plus a subagent section: work autonomously, finish with a concise report).
+  When it finishes, its final reply is written to `<session>/reports/<id>.md` and delivered back
+  to the parent automatically as a `[subagent report]` user message (the parent loop drains
+  reports before its next model call; the TUI starts a turn for them when idle) — no wait or poll
+  tool is needed. The model can still steer it with **`task_send`** (queues a message injected as
+  `[steering]` before the subagent's next model call), check it with **`task_status`** (running/
+  finished plus the latest transcript snippet) and stop it with **`task_kill`**.
   In the TUI, clicking a subagent transcript entry switches the view to that subagent's session:
   the transcript refreshes live, typing queues steering while it runs (even while the main turn
-  is still busy in `task_wait`; a finished subagent can be prompted directly), and Esc or `/back`
-  returns to the parent session at the same scroll position, replaying the events the main turn
-  produced while you were away.
+  is still busy; a finished subagent can be prompted directly), and Esc or `/back` returns to the
+  parent session at the same scroll position, replaying the events the main turn produced while
+  you were away.
 
 MCP servers are used through `bash`: the `<mcp>` block lists server names and the
 `fhb mcp list | tools <server> | call <server> <tool> '<json>'` commands, so no MCP tool schema
@@ -118,7 +122,7 @@ Everything composable is a toggleable plugin, on by default:
 | `mcp` | the `<mcp>` note for configured MCP servers |
 | `web` | the `web_search` and `web_fetch` tools |
 | `vision` | image paste/vision attachments and the `screenshot` tool |
-| `agents` | the `task` tool (subagent sessions) |
+| `agents` | the subagent tools (`task`, `task_send`, `task_status`, `task_kill`), subagent prompt and reports |
 | `meter` | the per-turn meter note appended to the transcript |
 
 Toggle them in `/settings` (or `/plugins [name [on|off]]`), with `--plugins`, or in `config.json`.

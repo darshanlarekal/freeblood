@@ -48,7 +48,6 @@ pub fn tools(cfg: freehand.config.Config) -> Vec<freehand.wire.ToolDef> {
     if enabled(cfg, "vision") { out.push(freehand.wire.screenshot_tool()) }
     if enabled(cfg, "agents") {
         out.push(freehand.wire.task_tool())
-        out.push(freehand.wire.task_wait_tool())
         out.push(freehand.wire.task_send_tool())
         out.push(freehand.wire.task_status_tool())
         out.push(freehand.wire.task_kill_tool())
@@ -81,14 +80,14 @@ test "plugins enable, disable and keep canonical order" {
     assert cfg.plugins == ["prompt", "bash", "skills", "mcp", "web", "vision", "agents", "meter"]
     set(mut cfg, "edit", true)
     assert cfg.plugins == ["prompt", "bash", "edit", "skills", "mcp", "web", "vision", "agents", "meter"]
-    assert tools(cfg).len() == 10
+    assert tools(cfg).len() == 9
     set(mut cfg, "bash", false)
     set(mut cfg, "edit", false)
-    assert tools(cfg).len() == 8
+    assert tools(cfg).len() == 7
     set(mut cfg, "web", false)
-    assert tools(cfg).len() == 6
-    set(mut cfg, "vision", false)
     assert tools(cfg).len() == 5
+    set(mut cfg, "vision", false)
+    assert tools(cfg).len() == 4
     set(mut cfg, "agents", false)
     assert tools(cfg).len() == 0
     assert from_csv("meter, bash") == ["bash", "meter"]

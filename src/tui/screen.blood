@@ -199,6 +199,8 @@ pub struct App {
     buffered_events: Vec<BufferedEv> = [],
     /// The session dir of the job currently running ("" when idle).
     job_session: str = "",
+    /// Last time the session's subagent report dir was polled.
+    report_poll_ns: u64 = 0,
     sub_refresh_ns: u64 = 0,
     sub_msg_count: u64 = 0,
     sub_was_running: bool = false,
@@ -433,10 +435,16 @@ pub fn App.on_worker(mut a: App, ev: freehand.events.Event, now_ns: u64) {
 
 /// Sets the context window for the chosen model from the fetched list (when the service reports one).
 pub fn App.adopt_context(mut a: App, ids: Vec<str>, ctxs: Vec<u64>) {
+    let found: u64 = 0
     for i in 0..ids.len() {
         if ids[i] == a.cfg.model && i < ctxs.len() && ctxs[i] > 0 {
-            a.cfg.context_window = ctxs[i]
+            found = ctxs[i]
         }
+    }
+    if found > 0 {
+        a.cfg.context_window = found
+    } else if a.cfg.context_window == 0 {
+        a.cfg.context_window = freehand.presets.model_context_window(a.cfg.model)
     }
 }
 
@@ -1897,7 +1905,7 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
             if code == terminal.KEY_ENTER {
                 let line = a.input.trim().clone()
                 // Viewing a running subagent: typing queues steering guidance, even while the
-                // parent turn is still running (e.g. blocked in task_wait).
+                // parent turn is still running (e.g. another tool call).
                 if !a.viewing_sub.is_empty() && a.sub_was_running {
                     if line.is_empty() && a.pastes.len() == 0 { return Act.Stay }
                     let shown = display_prompt(line, a.pastes)
@@ -2539,13 +2547,22 @@ fn table_row(cells: Vec<str>, widths: Vec<u64>, aligns: Vec<u8>, style: terminal
     out
 }
 
-/// Renders a markdown table as a box-drawing grid, shrinking columns to fit `wrap_w`.
+/// True when any cell of column `c` contains a space (so it can wrap at word boundaries).
+fn col_wrappable(rows: Vec<Vec<str>>, c: u64) -> bool {
+    for r in 0..rows.len() {
+        if c < rows[r].len() && rows[r][c].contains(" ") { return true }
+    }
+    false
+}
+
+/// Renders a markdown table as a thin ruled grid (header row in the code blue, one rule per
+/// row), shrinking wrappable columns first to fit `wrap_w`.
 fn render_table(move rows: Vec<Vec<str>>, aligns_in: Vec<u8>, wrap_w: u64) -> Vec<VLine> {
     let out: Vec<VLine> = []
     if rows.len() == 0 { return out }
     let base = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
     let border = freehand.fx.style(freehand.fx.RULE, terminal.ATTR_NONE)
-    let header_style = freehand.fx.style(freehand.fx.ACCENT, terminal.ATTR_BOLD)
+    let header_style = freehand.fx.style(freehand.fx.CODE, terminal.ATTR_BOLD)
     let aligns = copy_u8s(aligns_in)
     let ncols: u64 = 0
     for r in 0..rows.len() {
@@ -2585,15 +2602,23 @@ fn render_table(move rows: Vec<Vec<str>>, aligns_in: Vec<u8>, wrap_w: u64) -> Ve
     }
     let mut_sum: u64 = 0
     for w in widths { mut_sum += w }
-    // Shrink the widest column until the table fits (never below 2 cells).
+    // Shrink wrappable columns first (cells with spaces), then any column, down to 2 cells.
     loop {
         if mut_sum <= avail { break }
         let mut_wi: i64 = -1
         let mut_wmax: u64 = 2
         for c in 0..widths.len() {
-            if widths[c] > mut_wmax {
+            if widths[c] > mut_wmax && col_wrappable(rows, c) {
                 mut_wmax = widths[c]
                 mut_wi = c.to_i64()
+            }
+        }
+        if mut_wi < 0 {
+            for c in 0..widths.len() {
+                if widths[c] > mut_wmax {
+                    mut_wmax = widths[c]
+                    mut_wi = c.to_i64()
+                }
             }
         }
         if mut_wi < 0 { break }
@@ -2607,6 +2632,9 @@ fn render_table(move rows: Vec<Vec<str>>, aligns_in: Vec<u8>, wrap_w: u64) -> Ve
         out.push(table_border("├", "┼", "┤", widths, border))
         for r in 1..rows.len() {
             for l in move table_row(copy_cells(rows[r]), widths, aligns, base, border) { out.push(l) }
+            if r + 1 < rows.len() {
+                out.push(table_border("├", "┼", "┤", widths, border))
+            }
         }
     }
     out.push(table_border("└", "┴", "┘", widths, border))
@@ -3682,9 +3710,16 @@ fn current_top(a: App) -> (i64, u64) {
     let scroll = std.num.min(a.scroll_up, max_scroll)
     let start = if total > conv_h { total - conv_h - scroll } else { 0 }
     if start >= total { return (-1, 0) }
-    let e = lines[start].entry
+    // Blank separator/banner lines carry entry -1: anchor on the first real entry at or below.
+    let mut_k = start
+    loop {
+        if mut_k >= total { return (-1, 0) }
+        if lines[mut_k].entry >= 0 { break }
+        mut_k += 1
+    }
+    let e = lines[mut_k].entry
     let mut_off: u64 = 0
-    let mut_j = start
+    let mut_j = mut_k
     loop {
         if mut_j == 0 { break }
         if lines[mut_j - 1].entry != e { break }
@@ -3728,6 +3763,11 @@ fn replay_buffered(mut a: App, session: str, now_ns: u64) {
         }
     }
     a.buffered_events = move kept
+}
+
+/// True when this session has ever started a subagent (so background reports may arrive).
+fn has_subagents(a: App) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("${a.session}/subagents") catch { std.sys.IoError { .. } => false }
 }
 
 /// True while the subagent process in `dir` is still running (pid present, no exit code yet).
@@ -4099,7 +4139,7 @@ fn build_session_rows(a: App) -> Vec<SessionRow> needs { std.sys.Fs } {
         let line = "used      ${fmt_num(used)} / ${fmt_num(a.cfg.context_window)} tokens  ${bar_text(frac, 20)}  ${fmt_pct(used, a.cfg.context_window)}"
         rows.push(srow(line, text_c, false, 3))
     } else {
-        rows.push(srow("used      ${fmt_num(used)} tokens  (context window unknown; pick a model from /model)", text_c, false, 3))
+        rows.push(srow("used      ${fmt_num(used)} tokens  (context window unknown; set context_window in config)", text_c, false, 3))
     }
     if a.last_prompt > 0 {
         let hit = "last call  prompt ${fmt_num(a.last_prompt)} tokens · cached ${fmt_num(a.last_cached)} (${fmt_pct(a.last_cached, a.last_prompt)} cache hit)"
@@ -4107,10 +4147,11 @@ fn build_session_rows(a: App) -> Vec<SessionRow> needs { std.sys.Fs } {
     } else {
         rows.push(srow_dim("last call  no model call recorded yet", 3))
     }
-    let mut_tot = "totals     input ${fmt_num(a.total_prompt)} · output ${fmt_num(a.total_completion)} · cached ${fmt_num(a.total_cached)} · cache rate ${fmt_pct(a.total_cached, a.total_prompt)}"
+    let mut_tot = "totals     all turns · input ${fmt_num(a.total_prompt)} · output ${fmt_num(a.total_completion)} · cached ${fmt_num(a.total_cached)} · cache rate ${fmt_pct(a.total_cached, a.total_prompt)}"
     if !a.cost_text.is_empty() { mut_tot.push(" · cost ${a.cost_text}") }
     rows.push(srow(mut_tot, freehand.fx.OK, false, 3))
     rows.push(srow_dim("activity   ${a.total_turns} turns · ${a.total_calls} model calls · ${a.total_bash} tool runs", 3))
+    rows.push(srow_dim("note       context = last request's tokens; totals = cumulative across all turns", 3))
     rows.push(SessionRow { text: "" })
 
     // Breakdown table.
@@ -4631,8 +4672,12 @@ fn resume_session(mut a: App, dir: str, reload_cfg: bool) needs { std.sys.Fs, st
         }
         // The real executable path is discovered at startup, not stored per session: keep it.
         let keep_cmd = a.cfg.self_cmd.clone()
+        let keep_ctx = a.global.context_window
         a.cfg = loaded
         if !keep_cmd.is_empty() { a.cfg.self_cmd = keep_cmd }
+        if a.cfg.context_window == 0 {
+            a.cfg.context_window = if keep_ctx > 0 { keep_ctx } else { freehand.presets.model_context_window(a.cfg.model) }
+        }
     }
     let msgs = freehand.sessions.transcript(dir)
     // Older sessions stored the final reply only in result.md, not in transcript.json: put it back
@@ -4922,6 +4967,9 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
     let rx_ch: std.sync.Channel<freehand.events.Event> = std.sync.Channel.unbounded<freehand.events.Event>()
     let sink = std.sync.Channel.sink<freehand.events.Event>(rx_ch)
     let app = App.new(session_in, cfg_in, global_in)
+    if app.cfg.context_window == 0 {
+        app.cfg.context_window = if app.global.context_window > 0 { app.global.context_window } else { freehand.presets.model_context_window(app.cfg.model) }
+    }
     let run_started_ns = host.now()
     app.cols = ws.ws_col.to_u64()
     app.rows = ws.ws_row.to_u64()
@@ -5178,6 +5226,27 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                 }
                 dirty = true
             }
+            // Finished subagents drop a report in <session>/reports; when idle, start a turn so
+            // the model receives it automatically (no task_wait needed).
+            if !app.busy && app.viewing_sub.is_empty() && app.modal == MODAL_NONE && host.now() - app.report_poll_ns > 400_000_000 {
+                app.report_poll_ns = host.now()
+                let reps = freehand.agent.drain_reports(app.session)
+                if reps.len() > 0 {
+                    let report_text = ""
+                    for r in reps {
+                        if !report_text.is_empty() { report_text.push("\n\n") }
+                        report_text.push("[subagent report]\n")
+                        report_text.push(r.trim())
+                    }
+                    // Keep the viewport where the user is reading; the report entry and reply
+                    // land below, visible when they scroll or when the view is already at bottom.
+                    app.add(Kind.User, report_text.clone(), "")
+                    app.busy = true
+                    app.started_ns = host.now()
+                    app.pending_prompt = Option<str>.Some(report_text)
+                    dirty = true
+                }
+            }
             if app.need_undo {
                 app.need_undo = false
                 let target = app.rewind_target
@@ -5376,6 +5445,8 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
             } else if view_busy(app) {
                 now2 + 33_000_000
             } else if !app.viewing_sub.is_empty() {
+                now2 + 400_000_000
+            } else if has_subagents(app) {
                 now2 + 400_000_000
             } else if !app.status.is_empty() {
                 now2 + 100_000_000

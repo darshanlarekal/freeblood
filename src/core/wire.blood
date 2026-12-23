@@ -156,21 +156,8 @@ pub fn task_tool() -> ToolDef {
     ToolDef {
         function: ToolFn {
             name: "task",
-            description: "Start a subagent: a separate fhb session in the same workdir with the same provider/model. Runs in the background and returns its session path/id (marker [subagent: path]). Use task_wait to wait for its final reply, task_status to check progress, task_send to inject guidance/context while it runs, and task_kill to stop it. Multiple subagents can run in parallel. The subagent does not see this conversation.",
+            description: "Start a subagent: a separate fhb session in the same workdir with the same provider/model. It runs in the background and returns its session path/id immediately (marker [subagent: path]). When it finishes, its final reply is delivered back to this session automatically as a [subagent report] message — no need to wait or poll; just continue with other work or end your turn. Use task_send to inject guidance/context while it runs, task_status to check progress, task_kill to stop it. Multiple subagents can run in parallel. The subagent does not see this conversation.",
             parameters: Params { properties: move properties, required: ["prompt"] },
-        },
-    }
-}
-
-pub fn task_wait_tool() -> ToolDef {
-    let properties: Map<str, Prop> = Map.new()
-    properties.insert("session", Prop { kind: "string", description: .Some("the subagent session path or id from task") })
-    properties.insert("timeout_s", Prop { kind: "integer", description: .Some("seconds to wait (default 300)") })
-    ToolDef {
-        function: ToolFn {
-            name: "task_wait",
-            description: "Wait for a subagent started by task to finish and return its final reply (or a timeout message with its session path).",
-            parameters: Params { properties: move properties, required: ["session"] },
         },
     }
 }

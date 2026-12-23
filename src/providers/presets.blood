@@ -171,6 +171,38 @@ pub fn default_headers(cfg: freehand.config.Config) -> Vec<str> {
     out
 }
 
+
+/// A built-in context-window fallback for common model families, used when the provider's model
+/// list does not report one. 0 means unknown.
+pub fn model_context_window(model: str) -> u64 {
+    let m = model.trim()
+    if m.is_empty() { return 0 }
+    if m.contains("deepseek-v4") { return 1000000 }
+    if m.contains("deepseek") { return 128000 }
+    if m.contains("kimi") { return 256000 }
+    if m.contains("glm") { return 200000 }
+    if m.contains("minimax") { return 200000 }
+    if m.contains("qwen") { return 262144 }
+    if m.contains("gemini") { return 1000000 }
+    if m.contains("grok") { return 256000 }
+    if m.contains("claude") { return 200000 }
+    if m.contains("gpt-6") || m.contains("gpt-5") { return 400000 }
+    if m.contains("gpt") { return 128000 }
+    if m.contains("o3") || m.contains("o4") { return 200000 }
+    if m.contains("mistral") { return 128000 }
+    if m.contains("llama") { return 128000 }
+    0
+}
+
+test "context window fallback covers common model families" {
+    assert model_context_window("deepseek-v4.1-flash") == 1000000
+    assert model_context_window("kimi-k3") == 256000
+    assert model_context_window("glm-5.4") == 200000
+    assert model_context_window("claude-sonnet-5") == 200000
+    assert model_context_window("gemini-3-pro") == 1000000
+    assert model_context_window("some-local-model") == 0
+}
+
 test "opencode-go preset points at Console Go with its session header" {
     let p = lookup("opencode-go") ?? Preset { name: "", api_style: "", api_base: "", api_key_env: "" }
     assert p.api_style == "chat"

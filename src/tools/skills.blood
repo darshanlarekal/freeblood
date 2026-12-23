@@ -189,11 +189,12 @@ reorganize its own context at any time.
   path (or picking one in the `@` file menu) inserts an inline `🖼 @file.png` chip that becomes
   an `[image #N: path]` image part on send. Ctrl+V reads the system clipboard: clipboard images
   are saved to `$FHB_HOME/pastes/` and attached (wl-paste/xclip/pngpaste), text is pasted.
-- `task` — start a subagent (separate `fhb` session, same provider/model) in the background; it
-  returns the session path (marker `[subagent: path]`). Guide it while it runs: `task_send`
-  injects a steering message before its next model call, `task_status` shows progress,
-  `task_wait` blocks for the final reply, `task_kill` stops it. In the TUI, clicking a subagent
-  entry switches the view to its session (live refresh, typing steers it, Esc returns).
+- `task` — start a subagent (separate `fhb` session, same provider/model, own subagent prompt) in
+  the background; it returns the session path (marker `[subagent: path]`) and reports its final
+  reply back to this session automatically as a `[subagent report]` message when it finishes — no
+  wait/poll needed. Guide it while it runs with `task_send` (steering), check progress with
+  `task_status`, stop it with `task_kill`. In the TUI, clicking a subagent entry switches the view
+  to its session (live refresh, typing steers it, Esc returns).
 
 MCP servers are called through `bash` using `fhb mcp list | tools <server> | call <server> <tool>
 '<json>'`; the `<mcp>` context block lists the server names and commands, not tool schemas.
