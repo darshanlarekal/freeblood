@@ -92,7 +92,9 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   # headings, bullets, quotes and fenced code blocks in the palette's colours instead of raw
   markers: headings with a coloured bar (blood red / amber / green), gold numbered-list
   markers, accent bullets, blue code on a dark band, fenced code with a `│` bar and accent
-  quote bars.
+  quote bars. Markdown tables render as aligned box-drawing grids (`┌─┬─┐ │ ├─┼─┤ └─┴─┘`)
+  with a bold header row, per-column alignment from the `:---:` separator and cell wrapping when
+  a table is wider than the transcript (inline styling works inside cells).
 - **Links:** markdown links and `↗ URL` web_fetch lines are OSC 8 hyperlinks (underlined);
   hover underlines them in supporting terminals (kitty/ghostty/wezterm/foot) and
   **Ctrl+Click** opens the URL in your browser.

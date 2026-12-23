@@ -138,7 +138,7 @@ always carry `reasoning_effort` (`low`/`medium`/`high`/`max`). `/login` opens a 
 
 `screen.blood` is a full-screen terminal UI with a forked worker for model turns, so the screen
 stays live while the model works: Freeblood banner, streaming thinking/text, markdown with a
-palette, context bar and "slam" animation when the model edits its context, activity shimmer,
+palette (headings, lists, quotes, fenced code and box-drawing tables that shrink/wrap to fit), context bar and "slam" animation when the model edits its context, activity shimmer,
 command menu, `@` file completion, paste chips for large pastes, multi-line input, collapsible
 thinking/tool output, OSC 8 links, OSC 52 copy (`/copy`, `Ctrl+Y`), `/select`/F2 for native
 mouse selection, `/session` diagnostics, `/skills`, `/resume`, `/settings`, `/login`.
