@@ -88,7 +88,10 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   (`#F43F5E` accent, `#55555C` rules, `#FF4D8D` shell `$`, `#5CC98B` ok, `#FF6B6B` err,
   `#F2B84B` warn).
 - **Markdown replies:** assistant text renders **bold**, `inline code`, *italic*, [links](url),
-  # headings, bullets, quotes and fenced code blocks with styling instead of raw markers.
+  # headings, bullets, quotes and fenced code blocks in the palette's colours instead of raw
+  markers: headings with a coloured bar (blood red / amber / green), gold numbered-list
+  markers, accent bullets, blue code on a dark band, fenced code with a `│` bar and accent
+  quote bars.
 - **Activity line** while the model works: a breathing dot (`●`, 2.6 s pulse), what it is doing
   with a band of light sweeping along the words (shimmer, ~9 letters/s), elapsed seconds, and the
   running command with its own clock (`│ $ cmd · 3s`).
@@ -104,7 +107,8 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   A final reply is shown once (only interim text before a tool call is echoed early).
 - **Command menu:** typing `/` pops matching commands with descriptions above the input;
   `❯` marks the selection, ↑/↓ move, Tab completes, Enter runs, Esc clears.
-- **`?` shortcut sheet:** press `?` on an empty input for the key list; Esc closes.
+- **`?` shortcut sheet:** press `?` on an empty input for the key list — aligned columns on a
+  dark band with keys in accent bold, descriptions in grey and `│` separators; Esc closes.
 - **Streaming replies:** model turns stream over SSE (OpenAI-compatible `stream: true` with
   `stream_options.include_usage`, and Anthropic Messages `stream: true`). Reply text appears
   token by token as it arrives, and reasoning deltas are shown live in an expanded
@@ -114,6 +118,8 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   `✻ Thinking · N chars ▸ click to expand` line; click it to expand or collapse the reasoning
   text — expanding re-anchors the view on the block so the reasoning stays on screen
   (`show thinking blocks` off hides them entirely).
+- **Tool output:** a tool result shows its summary (`↳ 8 results`) plus the first two lines; click
+  the entry to expand the full output (or collapse it again).
 - **`/skills` panel:** a scrollable overlay listing each skill with its name, path and wrapped
   description (↑↓ / PgUp PgDn / mouse wheel scroll, Esc closes). The mouse wheel also scrolls the
   transcript and moves the selection in the model picker, resume picker and settings panels.

@@ -177,8 +177,7 @@ pub fn App.on_worker(mut a: App, ev: freehand.events.Event, now_ns: u64) {
         },
         freehand.events.TOOL_END => {
             a.tool_cmd = ""
-            let preview = first_lines(ev.extra, 2)
-            a.add(Kind.ToolOut, "↳ ${ev.text}", preview)
+            a.add(Kind.ToolOut, "↳ ${ev.text}", ev.extra)
         },
         freehand.events.STATUS => { a.add(Kind.Status, ev.text, "") },
         freehand.events.METER => {
@@ -1215,7 +1214,10 @@ fn str_chars(s: str) -> Vec<std.text.Char> {
 // ---- markdown (assistant replies) ---------------------------------------------------------------- //
 
 priv fn md_style(base: terminal.Style, bold: bool, italic: bool, code: bool, link: bool) -> terminal.Style {
-    let fg = if code { freehand.fx.CODE } else if link { freehand.fx.ACCENT } else { freehand.fx.TEXT }
+    if code {
+        return freehand.fx.style_bg(freehand.fx.CODE, freehand.fx.BAND, terminal.ATTR_NONE)
+    }
+    let fg = if link { freehand.fx.ACCENT } else if bold { freehand.fx.WHITE } else { freehand.fx.TEXT }
     let attr = terminal.ATTR_NONE
     if bold { attr = terminal.attr_with(attr, terminal.ATTR_BOLD) }
     if italic { attr = terminal.attr_with(attr, terminal.ATTR_ITALIC) }
@@ -1286,12 +1288,31 @@ fn md_inline(line: str, base: terminal.Style) -> Vec<Seg> {
     segs
 }
 
-/// Markdown block lines: fenced code, # headings, bullets and quotes, with inline styling per line.
+fn heading_color(level: u64) -> u32 {
+    if level == 1 { freehand.fx.ACCENT }
+    else if level == 2 { freehand.fx.WARN }
+    else if level == 3 { freehand.fx.OK }
+    else { freehand.fx.CODE }
+}
+
+/// Length of a leading numbered-list marker ("12. " / "3) "), or 0 when the line is not one.
+fn numbered_marker(t: str) -> u64 {
+    let i: u64 = 0
+    while i < t.len() && t.byte(i) >= 48 && t.byte(i) <= 57 { i += 1 }
+    if i == 0 || i + 2 > t.len() { return 0 }
+    let sep = t.byte(i)
+    if (sep == 46 || sep == 41) && t.byte(i + 1) == 32 { return i + 2 }
+    0
+}
+
+/// Markdown block lines: fenced code, # headings, bullets, numbered items and quotes, with inline
+/// styling per line in the palette's colours.
 fn md_lines(text: str, wrap_w: u64) -> Vec<VLine> {
     let out: Vec<VLine> = []
     let base = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
     let in_code = false
-    let inner_w = if wrap_w > 4 { wrap_w - 2 } else { 1 }
+    let inner_w = if wrap_w > 6 { wrap_w - 6 } else { 1 }
+    let text_w = if wrap_w > 4 { wrap_w - 4 } else { 1 }
     for raw in text.split("\n") {
         let t = raw.trim()
         if t.starts_with("```") {
@@ -1299,10 +1320,12 @@ fn md_lines(text: str, wrap_w: u64) -> Vec<VLine> {
             continue
         }
         if in_code {
+            let prefix_style = freehand.fx.style(freehand.fx.RULE, terminal.ATTR_NONE)
+            let code_style = freehand.fx.style_bg(freehand.fx.CODE, freehand.fx.BAND, terminal.ATTR_NONE)
             for w in wrap_text(raw, inner_w) {
                 let segs: Vec<Seg> = []
-                segs.push(Seg { text: "    ", style: base })
-                segs.push(Seg { text: w.clone(), style: freehand.fx.style(freehand.fx.CODE, terminal.ATTR_NONE) })
+                segs.push(Seg { text: "  │ ", style: prefix_style })
+                segs.push(Seg { text: " ${w}", style: code_style })
                 out.push(VLine { segs: move segs })
             }
             continue
@@ -1314,22 +1337,78 @@ fn md_lines(text: str, wrap_w: u64) -> Vec<VLine> {
         let hcount: u64 = 0
         while hcount < raw.len() && raw.byte(hcount) == '#' { hcount += 1 }
         let is_heading = hcount > 0 && hcount <= 6 && hcount < raw.len() && raw.byte(hcount) == ' '
-        let content: str = if is_heading { raw[hcount + 1..].trim().clone() } else { t.clone() }
-        let content2: str = if !is_heading && (content.starts_with("- ") || content.starts_with("* ")) {
-            "• ${content[2..].trim()}"
-        } else if !is_heading && content.starts_with("> ") {
-            "│ ${content[2..]}"
-        } else {
-            content.clone()
+        if is_heading {
+            let level = hcount
+            let color = heading_color(level)
+            let title = raw[hcount + 1..].trim()
+            let title_color = if level == 1 { freehand.fx.WHITE } else { color }
+            let title_lines = wrap_text(title, text_w)
+            for i in 0..title_lines.len() {
+                let w = title_lines[i]
+                let segs: Vec<Seg> = []
+                if i == 0 {
+                    segs.push(Seg { text: "  ▍ ", style: freehand.fx.style(color, terminal.ATTR_BOLD) })
+                } else {
+                    segs.push(Seg { text: "    ", style: base })
+                }
+                segs.push(Seg { text: w.clone(), style: freehand.fx.style(title_color, terminal.ATTR_BOLD) })
+                out.push(VLine { segs: move segs })
+            }
+            continue
         }
-        for w in wrap_text(content2, if wrap_w > 2 { wrap_w - 2 } else { 1 }) {
+        if t.starts_with("> ") {
+            let content = t[2..].trim()
+            let bar = freehand.fx.style(freehand.fx.ACCENT, terminal.ATTR_BOLD)
+            let quote_base = freehand.fx.style(freehand.fx.DIM, terminal.ATTR_ITALIC)
+            for w in wrap_text(content, text_w) {
+                let segs: Vec<Seg> = []
+                segs.push(Seg { text: "  ▏ ", style: bar })
+                for sg in md_inline(w, quote_base) { segs.push(sg.clone()) }
+                out.push(VLine { segs: move segs })
+            }
+            continue
+        }
+        if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("• ") {
+            let content = t[2..].trim()
+            let bullet = freehand.fx.style(freehand.fx.ACCENT, terminal.ATTR_BOLD)
+            let wrapped = wrap_text(content, text_w)
+            for i in 0..wrapped.len() {
+                let segs: Vec<Seg> = []
+                if i == 0 {
+                    segs.push(Seg { text: "  • ", style: bullet })
+                } else {
+                    segs.push(Seg { text: "    ", style: base })
+                }
+                for sg in md_inline(wrapped[i], base) { segs.push(sg.clone()) }
+                out.push(VLine { segs: move segs })
+            }
+            continue
+        }
+        let num_len = numbered_marker(t)
+        if num_len > 0 {
+            let marker = t[0..num_len]
+            let content = t[num_len..].trim()
+            let num_style = freehand.fx.style(freehand.fx.NUM, terminal.ATTR_BOLD)
+            let wrapped = wrap_text(content, text_w)
+            let indent = ""
+            for _ in 0..(2 + num_len) { indent.push(" ") }
+            for i in 0..wrapped.len() {
+                let segs: Vec<Seg> = []
+                if i == 0 {
+                    segs.push(Seg { text: "  ", style: base })
+                    segs.push(Seg { text: "$marker", style: num_style })
+                } else {
+                    segs.push(Seg { text: indent.clone(), style: base })
+                }
+                for sg in md_inline(wrapped[i], base) { segs.push(sg.clone()) }
+                out.push(VLine { segs: move segs })
+            }
+            continue
+        }
+        for w in wrap_text(t, if wrap_w > 2 { wrap_w - 2 } else { 1 }) {
             let segs: Vec<Seg> = []
             segs.push(Seg { text: "  ", style: base })
-            if is_heading {
-                segs.push(Seg { text: w.clone(), style: freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_BOLD) })
-            } else {
-                for sg in md_inline(w, base) { segs.push(sg.clone()) }
-            }
+            for sg in md_inline(w, base) { segs.push(sg.clone()) }
             out.push(VLine { segs: move segs })
         }
     }
@@ -1379,8 +1458,20 @@ fn build_lines(a: App, content_w: u64) -> Vec<VLine> {
             }
         }
         if e.kind is Kind.ToolOut && !e.extra.is_empty() {
-            for line in wrap_text(e.extra, wrap_w) {
-                out.push(vl_entry("    ${line}", freehand.fx.style(freehand.fx.DIM, terminal.ATTR_DIM), entry_id))
+            let out_lines = wrap_text(e.extra, wrap_w)
+            let out_style = freehand.fx.style(freehand.fx.DIM, terminal.ATTR_DIM)
+            let hint_style = freehand.fx.style(freehand.fx.DIM, terminal.ATTR_ITALIC)
+            let shown = if e.expanded { out_lines.len() } else { std.num.min(2u64, out_lines.len()) }
+            for i in 0..shown {
+                out.push(vl_entry("    ${out_lines[i]}", out_style, entry_id))
+            }
+            if out_lines.len() > 2 {
+                let hint = if e.expanded {
+                    "    ▴ click to collapse"
+                } else {
+                    "    ▸ ${out_lines.len() - 2} more lines · click to expand"
+                }
+                out.push(vl_entry(hint, hint_style, entry_id))
             }
         }
         out.push(vl("", style))
@@ -1802,20 +1893,30 @@ fn paint_menu(mut g: terminal.Grid, a: App, matches: Vec<str>, y0: u64, w: u64) 
 
 fn paint_help(mut g: terminal.Grid, a: App, y0: u64, w: u64, rows_avail: u64) {
     let items = shortcuts()
-    let cols: u64 = if w >= 92 { 3 } else if w >= 60 { 2 } else { 1 }
+    let cols: u64 = if w >= 110 { 3 } else if w >= 64 { 2 } else { 1 }
     let per_col = (items.len() + cols - 1) / cols
     let col_w = (w - 2) / cols
-    let key_w: u64 = 16
+    let key_w: u64 = 11
+    let bg = freehand.fx.BAND
+    let base_bg = freehand.fx.style_bg(freehand.fx.TEXT, bg, terminal.ATTR_NONE)
+    for r in 0..rows_avail {
+        terminal.clear_rect(mut g, terminal.rect(0, y0 + r, w, 1), base_bg)
+    }
     for i in 0..items.len() {
         let c = i / per_col
         let r = i % per_col
-        if r >= rows_avail { break }
+        if r >= rows_avail { continue }
         let y = y0 + r
         let x0 = 1 + c * col_w
         let (key, what) = items[i]
-        let x = terminal.put_str_clipped(mut g, x0, y, key_w, key, freehand.fx.style(freehand.fx.ACCENT, terminal.ATTR_BOLD))
-        if col_w > key_w {
-            let _ = terminal.put_str_clipped(mut g, x, y, col_w - key_w, what, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+        if c > 0 {
+            let _ = terminal.put_str_clipped(mut g, x0 - 1, y, 1, "│", freehand.fx.style_bg(freehand.fx.RULE, bg, terminal.ATTR_NONE))
+        }
+        let key_style = freehand.fx.style_bg(freehand.fx.ACCENT, bg, terminal.ATTR_BOLD)
+        let desc_style = freehand.fx.style_bg(freehand.fx.DIM, bg, terminal.ATTR_NONE)
+        let _ = terminal.put_str_clipped(mut g, x0 + 1, y, key_w, key, key_style)
+        if col_w > key_w + 2 {
+            let _ = terminal.put_str_clipped(mut g, x0 + 1 + key_w, y, col_w - key_w - 2, what, desc_style)
         }
     }
 }
@@ -2019,7 +2120,9 @@ fn click_at(mut a: App, row: u32) {
     let idx = lines[k].entry
     if idx >= 0 && idx.to_u64() < a.entries.len() {
         let i = idx.to_u64()
-        if a.entries[i].kind is Kind.Thinking && !a.entries[i].streaming {
+        let is_thinking = a.entries[i].kind is Kind.Thinking && !a.entries[i].streaming
+        let is_toolout = a.entries[i].kind is Kind.ToolOut
+        if is_thinking || is_toolout {
             let expanding = !a.entries[i].expanded
             a.entries[i].expanded = expanding
             // Keep the block in view: anchor its header near the top when expanding (so the
@@ -2232,7 +2335,7 @@ fn menu_height(a: App) -> u64 {
 fn help_height(a: App, w: u64, h: u64) -> u64 {
     if !a.help_open { return 0 }
     let items = shortcuts().len()
-    let cols: u64 = if w >= 92 { 3 } else if w >= 60 { 2 } else { 1 }
+    let cols: u64 = if w >= 110 { 3 } else if w >= 64 { 2 } else { 1 }
     let rows = (items + cols - 1) / cols
     std.num.min(rows, if h > 14 { h / 2 } else { 4 })
 }
@@ -2521,7 +2624,7 @@ fn resume_session(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys
             }
         } else if m.role == "tool" {
             let t = m.content.clone() ?? ""
-            a.add(Kind.ToolOut, "↳ output", first_lines(t, 2))
+            a.add(Kind.ToolOut, "↳ output", t)
         }
     }
     a.scroll_up = 0
@@ -2812,6 +2915,55 @@ test "markdown renders bold, code, headings, bullets and code fences as styled s
     }
     assert mut_code_line
     assert !joined.contains("```")
+}
+
+test "markdown colours headings, bullets and numbered markers" {
+    let lines = md_lines("# Head\n## Sub\n- bullet\n1. first item\n> quote\n`code`", 60)
+    let mut_head = false
+    let mut_bullet = false
+    let mut_num = false
+    let mut_quote = false
+    for l in lines {
+        for sg in l.segs {
+            if sg.text.contains("Head") && sg.style.fg == freehand.fx.col(freehand.fx.WHITE) && terminal.attr_has(sg.style.attr, terminal.ATTR_BOLD) { mut_head = true }
+            if sg.text.contains("Sub") && sg.style.fg == freehand.fx.col(freehand.fx.WARN) { mut_head = true }
+            if sg.text.contains("•") && sg.style.fg == freehand.fx.col(freehand.fx.ACCENT) { mut_bullet = true }
+            if sg.text.contains("1.") && sg.style.fg == freehand.fx.col(freehand.fx.NUM) { mut_num = true }
+            if sg.text.contains("▏") && sg.style.fg == freehand.fx.col(freehand.fx.ACCENT) { mut_quote = true }
+        }
+    }
+    assert mut_head && mut_bullet && mut_num && mut_quote
+}
+
+test "tool output entries show a preview, keep the full output, and expand on click" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    let full = "line one\nline two\nline three\nline four\nline five"
+    a.on_worker(freehand.events.Event { kind: freehand.events.TOOL_END, text: "exit 0", extra: full.clone() }, 0)
+    assert a.entries.len() == 1 && a.entries[0].kind is Kind.ToolOut
+    assert a.entries[0].extra == full
+    let collapsed = build_lines(a, 60)
+    let mut_has_five = false
+    let mut_has_hint = false
+    for l in collapsed {
+        for sg in l.segs {
+            if sg.text.contains("line five") { mut_has_five = true }
+            if sg.text.contains("click to expand") { mut_has_hint = true }
+        }
+    }
+    assert !mut_has_five && mut_has_hint
+    let mut_clicked = false
+    for row in 0..18u32 {
+        let ev = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: row, mods: 0 }
+        let _ = a.on_key(ev, "", 0)
+        if a.entries[0].expanded { mut_clicked = true; break }
+    }
+    assert mut_clicked
+    let expanded = build_lines(a, 60)
+    let mut_seen = false
+    for l in expanded {
+        for sg in l.segs { if sg.text.contains("line five") { mut_seen = true } }
+    }
+    assert mut_seen
 }
 
 test "kfmt shortens token counts" {
