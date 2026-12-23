@@ -22,6 +22,8 @@ pub struct Reply {
     pub thinking: Option<str> = Option.None,
     /// True when the reply came over a stream and its deltas were already delivered.
     pub streamed: bool = false,
+    /// The model that actually answered (may be a fallback model).
+    pub model_used: str = "",
 }
 
 /// One tool call assembled from stream deltas.
@@ -29,6 +31,7 @@ priv struct CallAcc {
     id: str = "",
     name: str = "",
     arguments: str = "",
+    item_id: str = "",
 }
 
 /// Accumulated state while a streamed reply arrives.
@@ -68,6 +71,54 @@ fn quote(s: str) -> str {
     let b = std.bytes.Bytes.new()
     std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
     std.bytes.Bytes.to_str(b) ?? "\"\""
+}
+
+/// Paths from `[image #N: /path]` markers in a message (pasted images / screenshots).
+fn extract_image_paths(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    loop {
+        if pos >= text.len() { break }
+        let a_rel = text[pos..].find("[image #") catch { std.NotFound { .. } => break }
+        let a = pos + a_rel
+        let c_rel = text[a..].find(": ") catch { std.NotFound { .. } => break }
+        let colon = a + c_rel
+        let e_rel = text[colon + 2..].find("]") catch { std.NotFound { .. } => break }
+        let end = colon + 2 + e_rel
+        let path = text[colon + 2..end].trim().clone()
+        if !path.is_empty() { out.push(path) }
+        pos = end + 1
+    }
+    out
+}
+
+fn image_media_type(path: str) -> str {
+    let low = std.text.lower(path)
+    if low.ends_with(".png") { "image/png" }
+    else if low.ends_with(".jpg") || low.ends_with(".jpeg") { "image/jpeg" }
+    else if low.ends_with(".webp") { "image/webp" }
+    else if low.ends_with(".gif") { "image/gif" }
+    else { "image/png" }
+}
+
+fn image_b64(path: str) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" }
+    let out = ""
+    let tbs: [u8] = data
+    std.enc.push_base64(mut out, tbs, tbs.len, std.enc.Base64.Standard)
+    out
+}
+
+fn image_data_uri(path: str) -> str needs { std.sys.Fs } {
+    let b64 = image_b64(path)
+    if b64.is_empty() { return "" }
+    "data:${image_media_type(path)};base64,${b64}"
+}
+
+fn anthropic_image_block(path: str) -> str needs { std.sys.Fs } {
+    let b64 = image_b64(path)
+    if b64.is_empty() { return "" }
+    "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${quote(image_media_type(path))},\"data\":${quote(b64)}}}"
 }
 
 /// The request timeout for one model call: generous headers and total budgets for slow models.
@@ -171,29 +222,95 @@ pub fn parse_reply(body: [u8]) -> Reply fails { Error } {
     }
 }
 
-fn call_chat(cfg: freehand.config.Config, key: Option<str>, system: str, messages: Vec<freehand.wire.Msg>, tools: Vec<freehand.wire.ToolDef>) -> Reply
-    needs { http.Client } fails { Error }
-{
-    let all: Vec<freehand.wire.Msg> = []
+priv fn build_chat_body(cfg: freehand.config.Config, system: str, messages: Vec<freehand.wire.Msg>, tools: Vec<freehand.wire.ToolDef>, stream: bool, with_usage: bool) -> str needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    b.push_str(quote(cfg.model))
+    b.push_str(",\"messages\":[")
+    let first = true
     if !system.is_empty() {
-        all.push(freehand.wire.Msg { role: "system", content: .Some(system.clone()) })
+        b.push_str("{\"role\":\"system\",\"content\":")
+        b.push_str(quote(system))
+        b.push_str("}")
+        first = false
     }
-    for m in messages { all.push(m.clone()) }
-    let choice: Option<str> = if tools.len() > 0 { Option<str>.Some("auto") } else { Option<str>.None }
-    let effort: Option<str> = if cfg.reasoning_effort.is_empty() {
-        Option<str>.None
+    for m in messages {
+        if !first { b.push_str(",") }
+        first = false
+        b.push_str("{\"role\":")
+        b.push_str(quote(m.role))
+        let text = m.content.clone() ?? ""
+        let imgs: Vec<str> = if m.role == "user" { extract_image_paths(text) } else { [] }
+        if imgs.len() > 0 {
+            b.push_str(",\"content\":[")
+            let any = false
+            if !text.is_empty() {
+                b.push_str("{\"type\":\"text\",\"text\":")
+                b.push_str(quote(text))
+                b.push_str("}")
+                any = true
+            }
+            for p in imgs {
+                let uri = image_data_uri(p)
+                if uri.is_empty() { continue }
+                if any { b.push_str(",") }
+                any = true
+                b.push_str("{\"type\":\"image_url\",\"image_url\":{\"url\":")
+                b.push_str(quote(uri))
+                b.push_str("}}")
+            }
+            b.push_str("]")
+        } else if m.content is .Some(t) {
+            b.push_str(",\"content\":")
+            b.push_str(quote(t))
+        }
+        if m.tool_calls is .Some(calls) {
+            b.push_str(",\"tool_calls\":[")
+            for i in 0..calls.len() {
+                if i > 0 { b.push_str(",") }
+                let c = calls[i]
+                b.push_str("{\"id\":")
+                b.push_str(quote(c.id))
+                b.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                b.push_str(quote(c.function.name))
+                b.push_str(",\"arguments\":")
+                b.push_str(quote(c.function.arguments))
+                b.push_str("}}")
+            }
+            b.push_str("]")
+        }
+        if m.tool_call_id is .Some(id) {
+            b.push_str(",\"tool_call_id\":")
+            b.push_str(quote(id))
+        }
+        b.push_str("}")
+    }
+    b.push_str("]")
+    if tools.len() > 0 {
+        b.push_str(",\"tools\":")
+        b.push_str(std.json.encode(tools))
+        b.push_str(",\"tool_choice\":\"auto\"")
+    }
+    if !cfg.reasoning_effort.is_empty() {
+        b.push_str(",\"reasoning_effort\":")
+        b.push_str(quote(cfg.reasoning_effort))
+    }
+    if stream {
+        b.push_str(",\"stream\":true")
+        if with_usage { b.push_str(",\"stream_options\":{\"include_usage\":true}") }
     } else {
-        Option<str>.Some(cfg.reasoning_effort.clone())
+        b.push_str(",\"stream\":false")
     }
-    let request = freehand.wire.ChatRequest {
-        model: cfg.model.clone(),
-        messages: move all,
-        tools: tools.clone(),
-        tool_choice: choice,
-        reasoning_effort: effort,
-    }
+    b.push_str("}")
+    std.bytes.Bytes.to_str(b) ?? "{}"
+}
+
+fn call_chat(cfg: freehand.config.Config, key: Option<str>, system: str, messages: Vec<freehand.wire.Msg>, tools: Vec<freehand.wire.ToolDef>) -> Reply
+    needs { http.Client, std.sys.Fs } fails { Error }
+{
+    let body = build_chat_body(cfg, system, messages, tools, false, false)
     let url = freehand.wire.join_url(cfg.api_base, "/chat/completions")
-    let plain = http.ClientRequest.post(url).with_json(request).with_timeout(model_timeout())
+    let plain = http.ClientRequest.post(url).with_json_body(body).with_timeout(model_timeout())
     let authorized = apply_headers(move plain, cfg, key)?
     let resp = http.Client.execute(authorized) catch {
         http.ClientError.Response { status, body, .. } => fail Error.Bad { detail: "HTTP $status from the model service: ${snippet(body.view_of())}" },
@@ -245,7 +362,7 @@ fn message_blocks(m: freehand.wire.Msg) -> (str, Vec<str>) {
 }
 
 /// Appends one `{"role":..,"content":[...]}` message; returns `false` (the next message is not first).
-fn flush_message(mut b: std.bytes.Bytes, first: bool, role: str, blocks: Vec<str>) -> bool {
+priv fn flush_message(mut b: std.bytes.Bytes, first: bool, role: str, blocks: Vec<str>) -> bool {
     if !first { b.push_str(",") }
     b.push_str("{\"role\":")
     b.push_str(quote(role))
@@ -261,7 +378,7 @@ fn flush_message(mut b: std.bytes.Bytes, first: bool, role: str, blocks: Vec<str
 /// Builds an Anthropic Messages request body from the internal OpenAI-chat transcript:
 /// system prompt at top level, tool calls as `tool_use` blocks, tool results as `tool_result`
 /// blocks, and adjacent same-role messages merged (tool results + the meter note share a user turn).
-pub fn build_anthropic_body(cfg: freehand.config.Config, system: str, messages: Vec<freehand.wire.Msg>, tools: Vec<freehand.wire.ToolDef>) -> str {
+priv fn build_anthropic_body(cfg: freehand.config.Config, system: str, messages: Vec<freehand.wire.Msg>, tools: Vec<freehand.wire.ToolDef>) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"model\":")
     b.push_str(quote(cfg.model))
@@ -404,10 +521,121 @@ pub fn parse_anthropic_reply(body: [u8]) -> Reply fails { Error } {
     }
 }
 
+fn message_blocks_media(m: freehand.wire.Msg) -> (str, Vec<str>) needs { std.sys.Fs } {
+    if m.role == "user" {
+        let text = m.content.clone() ?? ""
+        let imgs = extract_image_paths(text)
+        if imgs.len() > 0 {
+            let blocks: Vec<str> = []
+            if !text.is_empty() { blocks.push("{\"type\":\"text\",\"text\":${quote(text)}}") }
+            for p in imgs {
+                let blk = anthropic_image_block(p)
+                if !blk.is_empty() { blocks.push(blk) }
+            }
+            return ("user", move blocks)
+        }
+    }
+    message_blocks(m)
+}
+
+priv fn flush_message_ext(mut b: std.bytes.Bytes, first: bool, role: str, blocks: Vec<str>, cache_last: bool) -> bool {
+    if !first { b.push_str(",") }
+    b.push_str("{\"role\":")
+    b.push_str(quote(role))
+    b.push_str(",\"content\":[")
+    for i in 0..blocks.len() {
+        if i > 0 { b.push_str(",") }
+        let blk = blocks[i]
+        if cache_last && i + 1 == blocks.len() && blk.ends_with("}") {
+            let head: view str = blk[0..blk.len() - 1]
+            b.push_str(head)
+            b.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}}")
+        } else {
+            b.push_str(blk)
+        }
+    }
+    b.push_str("]}")
+    false
+}
+
+/// Anthropic request body with image blocks and an optional prompt-cache breakpoint.
+fn build_anthropic_request_body(cfg: freehand.config.Config, system: str, messages: Vec<freehand.wire.Msg>, tools: Vec<freehand.wire.ToolDef>, cache: bool) -> str needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    b.push_str(quote(cfg.model))
+    b.push_str(",\"max_tokens\":")
+    b.push_u64(cfg.max_tokens)
+    if !system.is_empty() {
+        b.push_str(",\"system\":")
+        b.push_str(quote(system))
+    }
+    b.push_str(",\"messages\":[")
+    let first = true
+    let cur_role = ""
+    let cur_blocks: Vec<str> = []
+    for m in messages {
+        let (role, blocks) = message_blocks_media(m)
+        if blocks.len() == 0 { continue }
+        if cur_blocks.len() > 0 && role != cur_role {
+            first = flush_message_ext(mut b, first, cur_role, cur_blocks, false)
+            cur_blocks.clear()
+        }
+        cur_role = role
+        for blk in move blocks { cur_blocks.push(blk) }
+    }
+    if cur_blocks.len() > 0 {
+        first = flush_message_ext(mut b, first, cur_role, cur_blocks, cache)
+    }
+    b.push_str("]")
+    if tools.len() == 0 {
+        b.push_str("}")
+        return std.bytes.Bytes.to_str(b) ?? "{}"
+    }
+    b.push_str(",\"tools\":[")
+    for ti in 0..tools.len() {
+        if ti > 0 { b.push_str(",") }
+        let t = tools[ti]
+        b.push_str("{\"name\":")
+        b.push_str(quote(t.function.name))
+        b.push_str(",\"description\":")
+        b.push_str(quote(t.function.description))
+        b.push_str(",\"input_schema\":{\"type\":\"object\",\"properties\":{")
+        let keys = t.function.parameters.properties.keys_view()
+        let pi: u64 = 0
+        for k in keys {
+            if pi > 0 { b.push_str(",") }
+            pi += 1
+            b.push_str(quote(k))
+            b.push_str(":")
+            match t.function.parameters.properties.get_view(k) {
+                .Some(p) => {
+                    b.push_str("{\"type\":")
+                    b.push_str(quote(p.kind))
+                    if p.description is .Some(d) {
+                        b.push_str(",\"description\":")
+                        b.push_str(quote(d))
+                    }
+                    b.push_str("}")
+                },
+                .None => { b.push_str("{}") },
+            }
+        }
+        b.push_str("},\"required\":[")
+        let req = t.function.parameters.required.view_of()
+        for ri in 0..req.len() {
+            if ri > 0 { b.push_str(",") }
+            b.push_str(quote(req[ri]))
+        }
+        b.push_str("]}}")
+    }
+    b.push_str("]}")
+    std.bytes.Bytes.to_str(b) ?? "{}"
+}
+
 fn call_anthropic(cfg: freehand.config.Config, key: Option<str>, system: str, messages: Vec<freehand.wire.Msg>, tools: Vec<freehand.wire.ToolDef>) -> Reply
-    needs { http.Client } fails { Error }
+    needs { http.Client, std.sys.Fs } fails { Error }
 {
-    let body = build_anthropic_body(cfg, system, messages, tools)
+    let body = build_anthropic_request_body(cfg, system, messages, tools, cfg.prompt_cache)
     let url = freehand.wire.join_url(cfg.api_base, "/messages")
     let plain = http.ClientRequest.post(url).with_json_body(body).with_timeout(model_timeout())
     let authorized = apply_headers(move plain, cfg, key)?
@@ -423,13 +651,353 @@ fn call_anthropic(cfg: freehand.config.Config, key: Option<str>, system: str, me
 
 /// Sends one model turn through the protocol `cfg.api_style` names.
 pub fn call(cfg: freehand.config.Config, key: Option<str>, system: str, messages: Vec<freehand.wire.Msg>, tools: Vec<freehand.wire.ToolDef>) -> Reply
-    needs { http.Client } fails { Error }
+    needs { http.Client, std.sys.Fs } fails { Error }
 {
     if cfg.api_style == "anthropic" {
         call_anthropic(cfg, key, system, messages, tools)?
+    } else if cfg.api_style == "responses" {
+        call_responses(cfg, key, system, messages, tools)?
     } else {
         call_chat(cfg, key, system, messages, tools)?
     }
+}
+
+// ---- OpenAI Responses API ------------------------------------------------------------------------ //
+
+fn responses_tool_schema(t: freehand.wire.ToolDef) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"type\":\"function\",\"name\":")
+    b.push_str(quote(t.function.name))
+    b.push_str(",\"description\":")
+    b.push_str(quote(t.function.description))
+    b.push_str(",\"parameters\":{\"type\":\"object\",\"properties\":{")
+    let keys = t.function.parameters.properties.keys_view()
+    let pi: u64 = 0
+    for k in keys {
+        if pi > 0 { b.push_str(",") }
+        pi += 1
+        b.push_str(quote(k))
+        b.push_str(":")
+        match t.function.parameters.properties.get_view(k) {
+            .Some(p) => {
+                b.push_str("{\"type\":")
+                b.push_str(quote(p.kind))
+                if p.description is .Some(d) {
+                    b.push_str(",\"description\":")
+                    b.push_str(quote(d))
+                }
+                b.push_str("}")
+            },
+            .None => { b.push_str("{}") },
+        }
+    }
+    b.push_str("},\"required\":[")
+    let req = t.function.parameters.required.view_of()
+    for ri in 0..req.len() {
+        if ri > 0 { b.push_str(",") }
+        b.push_str(quote(req[ri]))
+    }
+    b.push_str("]}}")
+    std.bytes.Bytes.to_str(b) ?? "{}"
+}
+
+fn build_responses_body(cfg: freehand.config.Config, system: str, messages: Vec<freehand.wire.Msg>, tools: Vec<freehand.wire.ToolDef>, stream: bool) -> str needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    b.push_str(quote(cfg.model))
+    if !system.is_empty() {
+        b.push_str(",\"instructions\":")
+        b.push_str(quote(system))
+    }
+    b.push_str(",\"input\":[")
+    let first = true
+    for m in messages {
+        if m.role == "system" { continue }
+        let text = m.content.clone() ?? ""
+        if m.role == "assistant" {
+            if !text.is_empty() {
+                if !first { b.push_str(",") }
+                first = false
+                b.push_str("{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":")
+                b.push_str(quote(text))
+                b.push_str("}]}")
+            }
+            if m.tool_calls is .Some(calls) {
+                for i in 0..calls.len() {
+                    if !first { b.push_str(",") }
+                    first = false
+                    let c = calls[i]
+                    b.push_str("{\"type\":\"function_call\",\"call_id\":")
+                    b.push_str(quote(c.id))
+                    b.push_str(",\"name\":")
+                    b.push_str(quote(c.function.name))
+                    b.push_str(",\"arguments\":")
+                    b.push_str(quote(c.function.arguments))
+                    b.push_str("}")
+                }
+            }
+        } else if m.role == "tool" {
+            if !first { b.push_str(",") }
+            first = false
+            let id = m.tool_call_id.clone() ?? ""
+            b.push_str("{\"type\":\"function_call_output\",\"call_id\":")
+            b.push_str(quote(id))
+            b.push_str(",\"output\":")
+            b.push_str(quote(text))
+            b.push_str("}")
+        } else {
+            if !first { b.push_str(",") }
+            first = false
+            b.push_str("{\"role\":\"user\",\"content\":[")
+            let any = false
+            if !text.is_empty() {
+                b.push_str("{\"type\":\"input_text\",\"text\":")
+                b.push_str(quote(text))
+                b.push_str("}")
+                any = true
+            }
+            for p in extract_image_paths(text) {
+                let uri = image_data_uri(p)
+                if uri.is_empty() { continue }
+                if any { b.push_str(",") }
+                any = true
+                b.push_str("{\"type\":\"input_image\",\"image_url\":")
+                b.push_str(quote(uri))
+                b.push_str("}")
+            }
+            b.push_str("]}")
+        }
+    }
+    b.push_str("]")
+    if tools.len() > 0 {
+        b.push_str(",\"tools\":[")
+        for i in 0..tools.len() {
+            if i > 0 { b.push_str(",") }
+            b.push_str(responses_tool_schema(tools[i]))
+        }
+        b.push_str("]")
+    }
+    if !cfg.reasoning_effort.is_empty() {
+        b.push_str(",\"reasoning\":{\"effort\":")
+        b.push_str(quote(cfg.reasoning_effort))
+        b.push_str("}")
+    }
+    if stream { b.push_str(",\"stream\":true") } else { b.push_str(",\"stream\":false") }
+    b.push_str("}")
+    std.bytes.Bytes.to_str(b) ?? "{}"
+}
+
+fn parse_responses_reply(body: [u8]) -> Reply fails { Error } {
+    try {
+        let c = std.json.Cursor.new(body)
+        let text_buf = std.bytes.Bytes.new()
+        let think_buf = std.bytes.Bytes.new()
+        let calls: Vec<freehand.wire.ToolCall> = []
+        let output = std.json.Cursor.field(c, "output")?
+        let it = output
+        loop {
+            let step = std.json.Cursor.next_elem(mut it)?
+            let .Some(item) = step else { break }
+            let kind = std.json.Cursor.opt_str(item, "type")? ?? ""
+            if kind == "message" {
+                match std.json.Cursor.opt_field(item, "content")? {
+                    .Some(content) => {
+                        let cit = content
+                        loop {
+                            let cs = std.json.Cursor.next_elem(mut cit)?
+                            let .Some(part) = cs else { break }
+                            let ptype = std.json.Cursor.opt_str(part, "type")? ?? ""
+                            if ptype == "output_text" {
+                                if std.json.Cursor.opt_str(part, "text")? is .Some(t) { text_buf.push_str(t) }
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            } else if kind == "function_call" {
+                let call_id = std.json.Cursor.opt_str(item, "call_id")? ?? (std.json.Cursor.opt_str(item, "id")? ?? "")
+                let name = std.json.Cursor.opt_str(item, "name")? ?? "bash"
+                let arguments = std.json.Cursor.opt_str(item, "arguments")? ?? "{}"
+                calls.push(freehand.wire.ToolCall { id: call_id, function: freehand.wire.FnCall { name: name, arguments: arguments } })
+            } else if kind == "reasoning" {
+                match std.json.Cursor.opt_field(item, "summary")? {
+                    .Some(sums) => {
+                        let sit = sums
+                        loop {
+                            let ss = std.json.Cursor.next_elem(mut sit)?
+                            let .Some(part) = ss else { break }
+                            if std.json.Cursor.opt_str(part, "text")? is .Some(t) { think_buf.push_str(t) }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        let text = std.bytes.Bytes.to_str(text_buf) ?? ""
+        let thought = std.bytes.Bytes.to_str(think_buf) ?? ""
+        let prompt_tokens: u64 = 0
+        let completion_tokens: u64 = 0
+        let cached_tokens: u64 = 0
+        let cost: Option<f64> = Option<f64>.None
+        match std.json.Cursor.opt_field(c, "usage")? {
+            .Some(u) => {
+                if std.json.Cursor.opt_u64(u, "input_tokens")? is .Some(v) { prompt_tokens = v }
+                if std.json.Cursor.opt_u64(u, "output_tokens")? is .Some(v) { completion_tokens = v }
+                if std.json.Cursor.opt_field(u, "input_tokens_details")? is .Some(d) {
+                    if std.json.Cursor.opt_u64(d, "cached_tokens")? is .Some(v) { cached_tokens = v }
+                }
+                if std.json.Cursor.opt_f64(u, "cost")? is .Some(v) { cost = Option<f64>.Some(v) }
+            },
+            .None => {},
+        }
+        Reply {
+            content: if text.is_empty() { Option<str>.None } else { Option<str>.Some(text) },
+            calls: move calls,
+            usage: freehand.meter.Usage { prompt_tokens: prompt_tokens, completion_tokens: completion_tokens, cached_tokens: cached_tokens, cost_usd: cost },
+            thinking: if thought.is_empty() { Option<str>.None } else { Option<str>.Some(thought) },
+        }
+    } catch {
+        std.json.Bad { .. } => fail Error.Bad { detail: "malformed Responses API JSON" },
+    }
+}
+
+fn call_responses(cfg: freehand.config.Config, key: Option<str>, system: str, messages: Vec<freehand.wire.Msg>, tools: Vec<freehand.wire.ToolDef>) -> Reply
+    needs { http.Client, std.sys.Fs } fails { Error }
+{
+    let body = build_responses_body(cfg, system, messages, tools, false)
+    let url = freehand.wire.join_url(cfg.api_base, "/responses")
+    let plain = http.ClientRequest.post(url).with_json_body(body).with_timeout(model_timeout())
+    let authorized = apply_headers(move plain, cfg, key)?
+    let resp = http.Client.execute(authorized) catch {
+        http.ClientError.Response { status, body, .. } => fail Error.Bad { detail: "HTTP $status from the model service: ${snippet(body.view_of())}" },
+        http.ClientError.Request { kind, .. } => fail Error.Bad { detail: "could not reach the model service: $kind" },
+    }
+    if resp.status != 200 {
+        fail Error.Http { status: resp.status, body: snippet(resp.body.view_of()) }
+    }
+    parse_responses_reply(resp.body.view_of())?
+}
+
+fn apply_responses_chunk(mut acc: StreamAcc, data: str) -> (str, str) {
+    let out_text = ""
+    let out_think = ""
+    let bytes = std.bytes.of_str(data)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let ok: bool = try {
+        let kind = std.json.Cursor.opt_str(c, "type")? ?? ""
+        if kind == "response.output_text.delta" {
+            if std.json.Cursor.opt_str(c, "delta")? is .Some(t) && !t.is_empty() {
+                out_text.push(t)
+                acc.text.push_str(t)
+            }
+        } else if kind == "response.reasoning_summary_text.delta" || kind == "response.reasoning_text.delta" {
+            if std.json.Cursor.opt_str(c, "delta")? is .Some(t) && !t.is_empty() {
+                out_think.push(t)
+                acc.think.push_str(t)
+            }
+        } else if kind == "response.output_item.added" {
+            match std.json.Cursor.opt_field(c, "item")? {
+                .Some(item) => {
+                    let itype = std.json.Cursor.opt_str(item, "type")? ?? ""
+                    if itype == "function_call" {
+                        let item_id = std.json.Cursor.opt_str(item, "id")? ?? ""
+                        let call_id = std.json.Cursor.opt_str(item, "call_id")? ?? ""
+                        let name = std.json.Cursor.opt_str(item, "name")? ?? ""
+                        let args = std.json.Cursor.opt_str(item, "arguments")? ?? ""
+                        acc.calls.push(CallAcc { id: call_id, name: name, arguments: args, item_id: item_id })
+                    }
+                },
+                .None => {},
+            }
+        } else if kind == "response.function_call_arguments.delta" {
+            if std.json.Cursor.opt_str(c, "delta")? is .Some(t) {
+                let item_id = std.json.Cursor.opt_str(c, "item_id")? ?? ""
+                for i in 0..acc.calls.len() {
+                    if acc.calls[i].item_id == item_id { acc.calls[i].arguments.push(t) }
+                }
+            }
+        } else if kind == "response.completed" {
+            match std.json.Cursor.opt_field(c, "response")? {
+                .Some(resp) => {
+                    match std.json.Cursor.opt_field(resp, "usage")? {
+                        .Some(u) => {
+                            if std.json.Cursor.opt_u64(u, "input_tokens")? is .Some(v) { acc.prompt_tokens = v }
+                            if std.json.Cursor.opt_u64(u, "output_tokens")? is .Some(v) { acc.completion_tokens = v }
+                            match std.json.Cursor.opt_field(u, "input_tokens_details")? {
+                                .Some(d) => {
+                                    if std.json.Cursor.opt_u64(d, "cached_tokens")? is .Some(v) { acc.cached_tokens = v }
+                                },
+                                .None => {},
+                            }
+                            if std.json.Cursor.opt_f64(u, "cost")? is .Some(v) { acc.cost = Option<f64>.Some(v) }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok { return (out_text, out_think) }
+    (out_text, out_think)
+}
+
+fn stream_responses(
+    cfg: freehand.config.Config,
+    key: Option<str>,
+    system: str,
+    messages: Vec<freehand.wire.Msg>,
+    tools: Vec<freehand.wire.ToolDef>,
+    on_delta: |str, bool| -> bool,
+) -> Reply
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs }
+    fails { Error }
+{
+    let body = build_responses_body(cfg, system, messages, tools, true)
+    let url = freehand.wire.join_url(cfg.api_base, "/responses")
+    let plain0 = http.ClientRequest.post(url).with_json_body(body).with_timeout(model_timeout())
+    let plain = plain0.with_header("Accept", "text/event-stream") catch {
+        _ => fail Error.Bad { detail: "the stream request could not be built" },
+    }
+    let authorized = apply_headers(move plain, cfg, key)?
+    let s: http.HttpStream = http.HttpStream.open(authorized, stream_config(cfg)) catch {
+        http.ClientError.Response { status, body, .. } => fail Error.Bad { detail: "HTTP $status from the model service: ${snippet(body.view_of())}" },
+        http.ClientError.Request { kind, .. } => fail Error.Bad { detail: "could not reach the model service: $kind" },
+    }
+    defer http.HttpStream.close(move s)
+    if s.status() != 200 {
+        let body: Vec<u8> = s.read_all_bytes() catch {
+            http.ClientError.Request { .. } => [],
+            http.ClientError.Response { .. } => [],
+        }
+        fail Error.Http { status: s.status(), body: snippet(body.view_of()) }
+    }
+    let parser = http.SseParser.new()
+    let acc = new_stream_acc()
+    loop {
+        let step = s.next_sse(mut parser) catch {
+            _ => fail Error.Bad { detail: "the model stream was interrupted" },
+        }
+        let .Some(ev) = step else { break }
+        let data = ev.data.clone()
+        let trimmed = data.trim()
+        if trimmed.is_empty() { continue }
+        if trimmed == "[DONE]" { break }
+        if trimmed.contains("\"type\":\"error\"") || trimmed.contains("\"type\":\"response.failed\"") {
+            fail Error.Bad { detail: "model error: ${snippet(std.bytes.of_str(trimmed).view_of())}" }
+        }
+        let (text, think) = apply_responses_chunk(mut acc, data)
+        if !think.is_empty() {
+            if !on_delta(think.clone(), true) { break }
+        }
+        if !text.is_empty() {
+            if !on_delta(text.clone(), false) { break }
+        }
+    }
+    finish_stream(acc)
 }
 
 // ---- streaming ----------------------------------------------------------------------------------- //
@@ -687,31 +1255,12 @@ fn stream_chat(
     tools: Vec<freehand.wire.ToolDef>,
     on_delta: |str, bool| -> bool,
 ) -> Reply
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs }
     fails { Error }
 {
-    let all: Vec<freehand.wire.Msg> = []
-    if !system.is_empty() {
-        all.push(freehand.wire.Msg { role: "system", content: .Some(system.clone()) })
-    }
-    for m in messages { all.push(m.clone()) }
-    let choice: Option<str> = if tools.len() > 0 { Option<str>.Some("auto") } else { Option<str>.None }
-    let effort: Option<str> = if cfg.reasoning_effort.is_empty() {
-        Option<str>.None
-    } else {
-        Option<str>.Some(cfg.reasoning_effort.clone())
-    }
-    let request = freehand.wire.ChatRequest {
-        model: cfg.model.clone(),
-        messages: move all,
-        tools: tools.clone(),
-        tool_choice: choice,
-        reasoning_effort: effort,
-        stream: true,
-        stream_options: .Some(freehand.wire.StreamOptions { include_usage: true }),
-    }
+    let body = build_chat_body(cfg, system, messages, tools, true, true)
     let url = freehand.wire.join_url(cfg.api_base, "/chat/completions")
-    let plain0 = http.ClientRequest.post(url).with_json(request).with_timeout(model_timeout())
+    let plain0 = http.ClientRequest.post(url).with_json_body(body).with_timeout(model_timeout())
     let plain = plain0.with_header("Accept", "text/event-stream") catch {
         _ => fail Error.Bad { detail: "the stream request could not be built" },
     }
@@ -759,10 +1308,10 @@ fn stream_anthropic(
     tools: Vec<freehand.wire.ToolDef>,
     on_delta: |str, bool| -> bool,
 ) -> Reply
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs }
     fails { Error }
 {
-    let body = with_stream_flag(build_anthropic_body(cfg, system, messages, tools))
+    let body = with_stream_flag(build_anthropic_request_body(cfg, system, messages, tools, cfg.prompt_cache))
     let url = freehand.wire.join_url(cfg.api_base, "/messages")
     let plain0 = http.ClientRequest.post(url).with_json_body(body).with_timeout(model_timeout())
     let plain = plain0.with_header("Accept", "text/event-stream") catch {
@@ -804,7 +1353,7 @@ fn stream_anthropic(
 
 /// Sends one model turn over a streaming connection; falls back to a buffered call for services
 /// that do not stream (or answer with plain JSON). Deltas go to `on_delta(text, is_thinking)`.
-pub fn call_stream(
+fn attempt_stream(
     cfg: freehand.config.Config,
     key: Option<str>,
     system: str,
@@ -812,12 +1361,14 @@ pub fn call_stream(
     tools: Vec<freehand.wire.ToolDef>,
     on_delta: |str, bool| -> bool,
 ) -> Reply
-    needs { http.Client, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+    needs { http.Client, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs }
     fails { Error }
 {
     let reply: Reply = try {
         if cfg.api_style == "anthropic" {
             stream_anthropic(cfg, key, system, messages, tools, on_delta)?
+        } else if cfg.api_style == "responses" {
+            stream_responses(cfg, key, system, messages, tools, on_delta)?
         } else {
             stream_chat(cfg, key, system, messages, tools, on_delta)?
         }
@@ -835,6 +1386,84 @@ pub fn call_stream(
         call(cfg, key, system, messages, tools)?
     } else {
         reply
+    }
+}
+
+fn retryable_status(status: u16) -> bool {
+    status == 408 || status == 409 || status == 429 || status >= 500
+}
+
+fn backoff_sleep(base_ms: u64, attempt: u64) needs { std.sys.Clock } {
+    let ms = base_ms
+    let k: u64 = 0
+    while k < attempt && k < 6 {
+        ms *= 2
+        k += 1
+    }
+    std.time.sleep(std.time.Duration { ns: (ms * 1_000_000).to_i64() })
+}
+
+/// Sends one model turn with retries/backoff on transient failures and optional fallback models.
+pub fn call_stream(
+    cfg: freehand.config.Config,
+    key: Option<str>,
+    system: str,
+    messages: Vec<freehand.wire.Msg>,
+    tools: Vec<freehand.wire.ToolDef>,
+    on_delta: |str, bool| -> bool,
+) -> Reply
+    needs { http.Client, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs }
+    fails { Error }
+{
+    let models: Vec<str> = [cfg.model.clone()]
+    for m in cfg.fallback_models {
+        if !m.is_empty() && m != cfg.model { models.push(m.clone()) }
+    }
+    let mi: u64 = 0
+    let attempts: u64 = 0
+    loop {
+        let mut_cfg = cfg.clone()
+        mut_cfg.model = models[mi].clone()
+        let res: std.Result<Reply, Error> = try attempt_stream(mut_cfg, key, system, messages, tools, on_delta)
+        match res {
+            .Ok(reply) => {
+                let mut_reply = reply
+                mut_reply.model_used = models[mi].clone()
+                return mut_reply
+            },
+            .Err(e) => {
+                match e {
+                    Error.Http { status, body } => {
+                        if retryable_status(status) {
+                            if attempts < cfg.retries {
+                                attempts += 1
+                                backoff_sleep(cfg.retry_backoff_ms, attempts - 1)
+                                continue
+                            } else if mi + 1 < models.len() {
+                                mi += 1
+                                attempts = 0
+                                continue
+                            }
+                        }
+                        fail Error.Http { status, body }
+                    },
+                    Error.Bad { detail } => {
+                        if detail.starts_with("could not reach") || detail.starts_with("request failed") {
+                            if attempts < cfg.retries {
+                                attempts += 1
+                                backoff_sleep(cfg.retry_backoff_ms, attempts - 1)
+                                continue
+                            } else if mi + 1 < models.len() {
+                                mi += 1
+                                attempts = 0
+                                continue
+                            }
+                        }
+                        fail Error.Bad { detail }
+                    },
+                }
+            },
+        }
     }
 }
 
@@ -967,4 +1596,50 @@ test "build_anthropic_body merges tool results and notes into one user turn" {
     assert body.contains("{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash\",\"input\":{\"command\":\"ls\",\"timeout_s\":5}}]}")
     assert body.contains("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"a.txt\"},{\"type\":\"text\",\"text\":\"[turn 1]\"}]}")
     assert body.contains("\"input_schema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"the bash command to run\"},\"timeout_s\":{\"type\":\"integer\",\"description\":\"seconds before the command is killed\"}},\"required\":[\"command\"]}")
+}
+
+test "parse_responses_reply reads output text, function_call and usage" {
+    let body = b"{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]},{\"type\":\"function_call\",\"call_id\":\"call_r1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}],\"usage\":{\"input_tokens\":80,\"output_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":30}}}"
+    let r = parse_responses_reply(body)?
+    assert r.content == .Some("hello")
+    assert r.calls.len() == 1 && r.calls[0].id == "call_r1" && r.calls[0].function.name == "bash"
+    assert r.usage.prompt_tokens == 80 && r.usage.completion_tokens == 12 && r.usage.cached_tokens == 30
+}
+
+test "apply_responses_chunk accumulates text, reasoning, tool arguments and usage" {
+    let acc = new_stream_acc()
+    let (t1, _) = apply_responses_chunk(mut acc, "{\"type\":\"response.output_text.delta\",\"delta\":\"hi \"}")
+    assert t1 == "hi "
+    let (_, th) = apply_responses_chunk(mut acc, "{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"think\"}")
+    assert th == "think"
+    let (_, _) = apply_responses_chunk(mut acc, "{\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"\"}}")
+    let (_, _) = apply_responses_chunk(mut acc, "{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"command\\\":\\\"ls\\\"}\"}")
+    let (_, _) = apply_responses_chunk(mut acc, "{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":4}}}}")
+    let r = finish_stream(acc)
+    assert r.content == .Some("hi ")
+    assert r.thinking == .Some("think")
+    assert r.calls.len() == 1 && r.calls[0].id == "call_1" && r.calls[0].function.arguments == "{\"command\":\"ls\"}"
+    assert r.usage.prompt_tokens == 10 && r.usage.cached_tokens == 4
+}
+
+test "extract_image_paths and retryable_status" {
+    let paths = extract_image_paths("see [image #1: /tmp/a.png] and [image #2: /tmp/b.jpg]")
+    assert paths.len() == 2 && paths[0] == "/tmp/a.png" && paths[1] == "/tmp/b.jpg"
+    assert retryable_status(429) && retryable_status(503) && retryable_status(408)
+    assert !retryable_status(400) && !retryable_status(401) && !retryable_status(404)
+}
+
+test "build_chat_body embeds an image marker as a data uri" {
+    provide { std.sys.SystemFs } {
+        let path = "/tmp/opencode/fhb-img-test.png"
+        let _ = try std.sys.write_text(path, "PNGDATA")
+        let cfg = freehand.config.Config { model: "m", ..freehand.config.Config {} }
+        let msgs: Vec<freehand.wire.Msg> = [
+            freehand.wire.Msg { role: "user", content: .Some("look [image #1: ${path}]") },
+        ]
+        let body = build_chat_body(cfg, "sys", msgs, [], false, false)
+        assert body.contains("\"type\":\"image_url\"")
+        assert body.contains("data:image/png;base64,")
+        assert body.contains("look [image #1:")
+    }
 }

@@ -161,8 +161,8 @@ pub fn resolve_config(move cfg: freehand.config.Config, args: Cli, fresh: bool) 
         }
     }
     if args.api_style is .Some(style) {
-        if style != "chat" && style != "anthropic" {
-            fail freehand.agent.Stop { message: "--api-style must be chat or anthropic, got '$style'" }
+        if style != "chat" && style != "anthropic" && style != "responses" {
+            fail freehand.agent.Stop { message: "--api-style must be chat, anthropic or responses, got '$style'" }
         }
         cfg.api_style = style.clone()
     }
@@ -459,8 +459,12 @@ fn run(args: Cli) -> u8
     }
     let cfg = resolve_config(move loaded, args, fresh)?
     if args.api_key is .Some(k) { cfg.api_key = k.clone() }
-    let argv = std.os.args()
-    if argv.len() > 0 { cfg.self_cmd = argv[0].clone() }
+    let exe: Option<str> = try {
+        Option<str>.Some(std.sys.Fs.read_link("/proc/self/exe")?)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+    }
+    cfg.self_cmd = exe ?? "fhb"
     cfg.context_extra = freehand.context.build(cfg)
     // A key stored globally still applies to an existing session, which never stores one itself.
     if cfg.api_key.is_empty() && !global.api_key.is_empty() {
@@ -485,7 +489,10 @@ fn run(args: Cli) -> u8
     let fetch = fetch_config(cfg)
     let reporter = freehand.events.headless(true)
     let outcome: std.Result<str, freehand.agent.Stop> = provide { http.ClientFetch(fetch), http.tls.Live } {
-        try freehand.agent.run(cfg, key, session, task, reporter)
+        if cfg.mcp_native && freehand.plugins.enabled(cfg, "mcp") {
+            cfg.mcp_native_tools = freehand.mcp.native_tools(cfg)
+        }
+        try freehand.agent.run(cfg, key, session, task, reporter, false)
     }
     freehand.events.Reporter.release(reporter)
     let final_text: str = match outcome {

@@ -58,6 +58,12 @@ pub fn lookup(name: str) -> Option<Preset> {
             opencode: true,
             models_base: "https://opencode.ai/inference/v1",
         }),
+        "openai-responses" => .Some(Preset {
+            name: "openai-responses",
+            api_style: "responses",
+            api_base: "https://api.openai.com/v1",
+            api_key_env: "OPENAI_API_KEY",
+        }),
         "anthropic" => .Some(Preset {
             name: "anthropic",
             api_style: "anthropic",
@@ -130,7 +136,7 @@ pub fn lookup(name: str) -> Option<Preset> {
 }
 
 pub fn names() -> str {
-    "openai, opencode-go, opencode, opencode-go-anthropic, opencode-anthropic, anthropic, openrouter, deepseek, xai, groq, together, mistral, gemini, ollama, lmstudio, vllm"
+    "openai, openai-responses, opencode-go, opencode, opencode-go-anthropic, opencode-anthropic, anthropic, openrouter, deepseek, xai, groq, together, mistral, gemini, ollama, lmstudio, vllm"
 }
 
 /// How the API key travels for this config: an explicit `auth` wins, else the preset's choice.

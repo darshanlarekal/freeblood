@@ -36,10 +36,17 @@ For one user prompt, `freehand.agent.run`:
 - calls the model over a streaming connection (`freehand.provider.call_stream`): OpenAI-compatible
   Chat Completions or Anthropic Messages, SSE deltas for text and reasoning, falling back to a
   buffered call when a service does not stream;
-- executes each tool call (`bash`, `edit`, `web_search`, `web_fetch`), appends the assistant tool
-  call and the tool results to the transcript, and reports progress events to the UI;
+- executes each tool call (`bash`, `edit`, `web_search`, `web_fetch`, `screenshot`, `task`, and
+  optionally native `mcp__<server>__<tool>` tools), appends the assistant tool call and the tool
+  results to the transcript, and reports progress events to the UI;
 - records usage in `meter.Totals` (persisted as `usage.json`), appends the meter note, writes the
-  transcript, and loops until a reply with no tool call;
+  transcript, and loops until a reply with no tool call; transient 429/5xx/network failures are
+  retried with exponential backoff (`retries`, `retry_backoff_ms`) and optional `fallback_models`;
+- warns at 75% of the context window and auto-compacts at `compact_at_pct` (`auto_compact`);
+- gates dangerous bash commands by `approval` (`yolo`, `allowlist`, `ask` in the TUI) and runs
+  `pre_tool`/`post_tool`/`pre_turn`/`post_turn` shell hooks;
+- snapshots the transcript/result before each user turn into `checkpoints/turn-N/` and backs up
+  files before `edit`, for `/undo` and `/rewind`;
 - adopts model edits to `transcript.json` between turns and after tool turns, exactly like
   upstream FreeHand's `load_transcript_if_edited`;
 - appends the final assistant reply to `transcript.json`, writes `result.md`, and returns it.
@@ -56,6 +63,7 @@ Under `$FHB_HOME/sessions/<id>/` (default `~/.fhb/sessions/`):
 | `transcript.json` | the OpenAI-chat message array the model can edit (includes the final reply) |
 | `result.md` | the final reply |
 | `usage.json` | cumulative input/output/cached tokens, cost, turns, tool runs (for `/session`) |
+| `checkpoints/turn-N/` | pre-turn transcript/result + edit backups (for `/undo`, `/rewind`) |
 | `log/outputs/` | full bash tool outputs (truncated in context) |
 
 ## Tools
@@ -70,10 +78,18 @@ Under `$FHB_HOME/sessions/<id>/` (default `~/.fhb/sessions/`):
   MCP → Exa MCP → Tavily keyless → Wikipedia → DuckDuckGo. Returns title/URL/snippet results.
 - **`web_fetch`** — fetch a URL directly (redirects followed), convert HTML to readable
   markdown-ish text, truncate to `web_fetch_max_chars`.
+- **`screenshot`** — capture the screen to a PNG (`grim`, `gnome-screenshot`, `scrot` or
+  ImageMagick `import`) and attach it for vision models; `/image <path>` and pasting an image
+  path attach images the same way (`[image #N: path]` markers become image parts in the request
+  for OpenAI chat, Responses and Anthropic).
+- **`task`** — delegate a self-contained task to a subagent: a separate `fhb` session in the same
+  workdir with the same provider/model, returning its final reply.
 
 MCP servers are used through `bash`: the `<mcp>` block lists server names and the
 `fhb mcp list | tools <server> | call <server> <tool> '<json>'` commands, so no MCP tool schema
-sits in the context. Skills follow the Agent Skills `SKILL.md` format and are listed in the
+sits in the context. With `mcp_native: true` the server tools are also exposed directly as
+`mcp__<server>__<tool>` tool definitions (schemas fetched at startup; calls go through
+`fhb mcp call`). Skills follow the Agent Skills `SKILL.md` format and are listed in the
 `<skills>` block with a path the model can read.
 
 ## Plugins (`src/core/plugins.blood`)
@@ -88,6 +104,8 @@ Everything composable is a toggleable plugin, on by default:
 | `skills` | the `<skills>` catalogue from `.agent/skills` (global and project) |
 | `mcp` | the `<mcp>` note for configured MCP servers |
 | `web` | the `web_search` and `web_fetch` tools |
+| `vision` | image paste/vision attachments and the `screenshot` tool |
+| `agents` | the `task` tool (subagent sessions) |
 | `meter` | the per-turn meter note appended to the transcript |
 
 Toggle them in `/settings` (or `/plugins [name [on|off]]`), with `--plugins`, or in `config.json`.
@@ -96,7 +114,9 @@ Toggle them in `/settings` (or `/plugins [name [on|off]]`), with `--plugins`, or
 
 Named presets (`openai`, `opencode-go`, `opencode`, `anthropic`, `openrouter`, `deepseek`, `xai`,
 `groq`, `together`, `mistral`, `gemini`, `ollama`, `lmstudio`, `vllm`, plus Anthropic-style
-variants) fill protocol (`chat` or `anthropic`), base URL, key env var and models URL. The API key
+variants and `openai-responses`) fill protocol (`chat`, `anthropic` or `responses`), base URL,
+key env var and models URL. Anthropic requests carry a prompt-cache breakpoint on the last user
+block (`prompt_cache`). The API key
 lives only in the global config (`fhb login`, `/login`), never in a session directory. Requests
 always carry `reasoning_effort` (`low`/`medium`/`high`/`max`). `/login` opens a provider picker;
 `/model` fetches the model list into a filterable picker and records the context window.

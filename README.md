@@ -133,6 +133,23 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   (`show thinking blocks` off hides them entirely).
 - **Tool output:** a tool result shows its summary (`↳ 8 results`) plus the first two lines; click
   the entry to expand the full output (or collapse it again).
+- **History, find, export, theme:** ↑/↓ on an empty input recalls prompt history (persisted in
+  `$FHB_HOME/history`), `Ctrl+R` searches it; `/find` jumps to transcript matches; `/export`
+  writes Markdown/HTML/JSON; `/theme light` remaps the palette for light terminals.
+- **Reliability & control:** transient model errors (408/409/429/5xx/network) retry with
+  exponential backoff (`retries`, `retry_backoff_ms`) and fall back to `fallback_models`;
+  `approval` gates dangerous bash commands (`yolo`, `allowlist`, or `ask` — the TUI shows a
+  ⚠ approval modal, y/Enter allows, n/Esc denies); `hooks` run shell commands on `pre_tool`,
+  `post_tool`, `pre_turn` and `post_turn`; `auto_compact` warns at 75% of the context window and
+  summarizes at `compact_at_pct`.
+- **Checkpoints:** each user turn snapshots the transcript/result into
+  `<session>/checkpoints/turn-N/` and backs up files before `edit`; `/undo` restores the last
+  turn (files + transcript), `/rewind N` goes back to turn N, `/branch` forks the session.
+- **Vision:** pasting an image path or `/image <path>` shows a `🖼 #1 · 1568×271` chip and sends
+  `[image #N: path]` markers as image parts (OpenAI chat, Responses and Anthropic); the
+  `screenshot` tool captures the screen and attaches it the same way.
+- **Subagents:** the `task` tool runs a separate `fhb` session in the same workdir with the same
+  provider/model and returns its final reply.
 - **Copying & selecting:** `Ctrl+Y` or `/copy` copies the last assistant reply to the clipboard
   (OSC 52 — works over SSH and inside tmux/screen), `/copy all` copies the whole conversation and
   `/copy thinking` the last reasoning block. Terminals normally capture mouse drags while mouse
@@ -171,7 +188,10 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   plus an estimated breakdown of the next request by system prompt, skills catalogue, MCP note,
   tool schemas, user messages, assistant replies, tool calls, tool results and harness notes),
   `/copy [last|all|thinking]`, `/select` (mouse selection mode), `/plugins [name [on|off]]`
-  (opens settings on the plugin rows, or toggles a plugin directly), `/new`, `/help`, `/quit`.
+  (opens settings on the plugin rows, or toggles a plugin directly), `/image <path>` (attach an
+  image), `/compact` (summarize the transcript), `/undo`, `/rewind N`, `/checkpoints`, `/branch`
+  (fork the session), `/find [text]`, `/export [md|html|json] [path]`, `/theme [dark|light]`,
+  `/plan <task>` (plan only), `/new`, `/help`, `/quit`.
 - Anything not starting with `/` is sent to the model as the next message of the same session.
 - `fhb "task"` or a piped prompt stays headless; only a terminal with no prompt opens the TUI.
 
@@ -188,6 +208,8 @@ The settings panel toggles, saving to the session and global config immediately:
 | `plugin: skills` | on / off | the `<skills>` catalogue from `.agent/skills` in the context |
 | `plugin: mcp` | on / off | the `<mcp>` note listing configured MCP servers |
 | `plugin: web` | on / off | the `web_search` and `web_fetch` tools |
+| `plugin: vision` | on / off | image paste/vision attachments and the `screenshot` tool |
+| `plugin: agents` | on / off | the `task` tool (subagent sessions) |
 | `plugin: meter` | on / off | the per-turn meter note appended to the transcript |
 
 **Reasoning level** is not in settings: `/reasoning [low|medium|high|max]` sets it (no argument
@@ -205,11 +227,12 @@ Same settings from the CLI: `--hide-thinking`, `--reasoning-effort low|medium|hi
 
 Everything the harness composes is a toggleable plugin (`src/core/plugins.blood`): **prompt** (system
 prompt), **bash** (the bash tool), **edit** (a second tool), **skills** (the skills catalogue),
-**mcp** (the MCP servers note), **web** (the `web_search` and `web_fetch` tools), **meter**
-(status note). Disable any in `/settings`, `--plugins`, or `config.json`; the request then carries
+**mcp** (the MCP servers note), **web** (the `web_search` and `web_fetch` tools), **vision**
+(image attachments + `screenshot`), **agents** (the `task` subagent tool), **meter** (status
+note). Disable any in `/settings`, `--plugins`, or `config.json`; the request then carries
 only the enabled tools (and no system message if `prompt` is off; skills/MCP blocks are appended
-to the system message when enabled). Old configs holding the 4-plugin default (pre-skills/mcp) or
-the 6-plugin default (pre-web) are migrated to the current default.
+to the system message when enabled). Old configs holding the 4-plugin default (pre-skills/mcp), the 6-plugin
+default (pre-web) or the 7-plugin default (pre-vision/agents) are migrated to the current default.
 
 The **edit** tool replaces an exact string in a file:
 `{ "path": "src/x.blood", "old_string": "a", "new_string": "b", "replace_all": false }` — it
@@ -261,7 +284,8 @@ fhb mcp call <server> <tool> '<json args>'    # call a tool and print its text r
 ```
 
 `plugin: mcp` off hides the `<mcp>` note (the CLI commands still work); `/mcp` in the TUI lists
-the servers.
+the servers. With `"mcp_native": true` the configured servers' tools are also exposed directly as
+`mcp__<server>__<tool>` definitions (schemas fetched at startup; calls go through `fhb mcp call`).
 
 ### Web search and fetch (`plugin: web`)
 
@@ -289,7 +313,9 @@ fhb web fetch https://example.com
 
 Config knobs: `web_provider` (`auto` or a provider name: `tavily`, `exa`, `brave`, `serper`,
 `searxng`, `parallel`, `exa-mcp`, `tavily-keyless`, `wikipedia`, `duckduckgo`), `searx_url`,
-`web_max_results` (default 5, capped at 10), `web_fetch_max_chars` (default 20000). The web API
+`web_max_results` (default 5, capped at 10), `web_fetch_max_chars` (default 20000). Other
+harness knobs: `theme`, `retries`, `retry_backoff_ms`, `fallback_models`, `approval`,
+`allow_commands`, `hooks`, `auto_compact`, `compact_at_pct`, `mcp_native`, `prompt_cache`. The web API
 keys are read from the environment on the main/UI thread and never written to a session config
 (`without_secret` strips them along with the model key).
 
@@ -305,6 +331,7 @@ and edit its session directory through bash, never sees the key.
 | Preset | Protocol | Base URL | Key env |
 |---|---|---|---|
 | `openai` / `openai-chat` (default) | chat | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| `openai-responses` | responses | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
 | `opencode-go` | chat | `https://opencode.ai/inference/go/openai/v1` | `OPENCODE_API_KEY` |
 | `opencode` | chat | `https://opencode.ai/inference/openai/v1` | `OPENCODE_API_KEY` |
 | `opencode-go-anthropic` | anthropic | `https://opencode.ai/inference/go/anthropic/v1` | `OPENCODE_API_KEY` |
@@ -321,8 +348,9 @@ and edit its session directory through bash, never sees the key.
 | `lmstudio` | chat | `http://127.0.0.1:1234/v1` | none |
 | `vllm` | chat | `http://127.0.0.1:8000/v1` | none |
 
-- **Two wire protocols:** `chat` (OpenAI-compatible Chat Completions) and `anthropic` (Anthropic
-  Messages). `--api-style chat|anthropic` overrides the preset; `--api-base`, `--api-key-env`,
+- **Three wire protocols:** `chat` (OpenAI-compatible Chat Completions), `anthropic` (Anthropic
+  Messages, with prompt-cache breakpoints) and `responses` (OpenAI Responses API, SSE
+  streaming). `--api-style chat|anthropic` overrides the preset; `--api-base`, `--api-key-env`,
   `--auth auto|bearer|x-api-key`, `--header "Name: Value"` (repeatable), `--max-tokens` override
   individual fields.
 - **OpenCode Go / Console:** every paid and Go text model is served through both API families, so

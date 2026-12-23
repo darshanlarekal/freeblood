@@ -149,6 +149,31 @@ pub fn web_fetch_tool() -> ToolDef {
     }
 }
 
+/// The subagent tool: run a separate fhb session on a self-contained task and return its reply.
+pub fn task_tool() -> ToolDef {
+    let properties: Map<str, Prop> = Map.new()
+    properties.insert("prompt", Prop { kind: "string", description: .Some("the task for the subagent; include all needed context") })
+    ToolDef {
+        function: ToolFn {
+            name: "task",
+            description: "Delegate a self-contained task to a subagent: starts a separate fhb session in the same workdir with the same provider/model and returns its final reply. Good for parallel research or isolated subtasks. The subagent does not see this conversation, so put all necessary context in the prompt.",
+            parameters: Params { properties: move properties, required: ["prompt"] },
+        },
+    }
+}
+
+/// The screenshot tool: capture the screen to a PNG and attach it for a vision model.
+pub fn screenshot_tool() -> ToolDef {
+    let properties: Map<str, Prop> = Map.new()
+    ToolDef {
+        function: ToolFn {
+            name: "screenshot",
+            description: "Capture the screen to a PNG (grim, gnome-screenshot, scrot or ImageMagick import) and attach the image to the conversation so a vision-capable model can see it.",
+            parameters: Params { properties: move properties, required: [] },
+        },
+    }
+}
+
 /// `base` joined to `path`, without doubling the slash between them.
 pub fn join_url(base: str, path: str) -> str {
     if base.ends_with("/") {

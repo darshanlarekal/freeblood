@@ -10,6 +10,8 @@ const EV_TURN_DONE: u8 = 10
 const EV_TURN_FAILED: u8 = 11
 const EV_MODELS: u8 = 12
 const EV_MODELS_FAIL: u8 = 13
+const EV_COMPACT_DONE: u8 = 18
+const EV_COMPACT_FAILED: u8 = 19
 
 const MODAL_NONE: u8 = 0
 const MODAL_KEY: u8 = 1
@@ -19,6 +21,7 @@ const MODAL_SKILLS: u8 = 4
 const MODAL_RESUME: u8 = 5
 const MODAL_SESSION: u8 = 6
 const MODAL_PROVIDERS: u8 = 7
+const MODAL_APPROVAL: u8 = 8
 const KEY_F2: u32 = 57365
 const ESC_QUIT_NS: u64 = 2_000_000_000
 const ESC_HINT: str = "press Esc again to quit"
@@ -66,6 +69,9 @@ pub struct Entry {
 struct PasteItem {
     text: str,
     chars: u64 = 0,
+    /// 0 = pasted text block, 1 = image path (vision attachment).
+    kind: u8 = 0,
+    dims: str = "",
 }
 
 /// One line in the /session panel.
@@ -132,6 +138,25 @@ pub struct App {
     files_loaded: bool = false,
     need_files: bool = false,
     file_index: u64 = 0,
+    approval_command: str = "",
+    approval_decision: Option<str> = Option.None,
+    compacting: bool = false,
+    need_compact: bool = false,
+    need_reload: bool = false,
+    need_undo: bool = false,
+    rewind_target: u64 = 0,
+    need_branch: bool = false,
+    need_checkpoints: bool = false,
+    need_export: bool = false,
+    export_format: str = "",
+    export_path: str = "",
+    history: Vec<str> = [],
+    hist_index: i64 = -1,
+    hist_draft: str = "",
+    find_query: str = "",
+    find_pos: u64 = 0,
+    need_history_save: bool = false,
+    need_image_dims: bool = false,
     copy_pending: Option<str> = Option.None,
     select_mode: bool = false,
     need_mouse_sync: bool = false,
@@ -219,6 +244,11 @@ pub fn App.on_worker(mut a: App, ev: freehand.events.Event, now_ns: u64) {
         freehand.events.TOOL_END => {
             a.tool_cmd = ""
             a.add(Kind.ToolOut, "↳ ${ev.text}", ev.extra)
+        },
+        freehand.events.NOTICE => { a.add(Kind.Info, ev.text, "") },
+        freehand.events.APPROVAL => {
+            a.approval_command = ev.text.clone()
+            a.modal = MODAL_APPROVAL
         },
         freehand.events.STATUS => { a.add(Kind.Status, ev.text, "") },
         freehand.events.METER => {
@@ -319,6 +349,18 @@ pub fn App.on_worker(mut a: App, ev: freehand.events.Event, now_ns: u64) {
                 let text = std.text.join(ids, "\n")
                 a.add(Kind.Info, text, "")
             }
+        },
+        EV_COMPACT_DONE => {
+            a.busy = false
+            a.compacting = false
+            a.need_reload = true
+            a.status = if ev.text.is_empty() { "compacted session" } else { ev.text.clone() }
+        },
+        EV_COMPACT_FAILED => {
+            a.busy = false
+            a.compacting = false
+            a.add(Kind.Error, "compact failed: ${ev.text}", "")
+            a.status = ""
         },
         EV_MODELS_FAIL => {
             a.busy = false
@@ -444,6 +486,124 @@ fn slash(mut a: App, line: str) -> Act {
     }
     if cmd == "/session" {
         a.need_session = true
+        return Act.Stay
+    }
+    if cmd == "/image" {
+        let path = arg.trim()
+        if path.is_empty() {
+            a.status = "usage: /image <path-to-png-or-jpg>"
+        } else if !freehand.plugins.enabled(a.cfg, "vision") {
+            a.status = "the vision plugin is off (enable it in /plugins or /settings)"
+        } else {
+            a.pastes.push(PasteItem { text: path.clone(), chars: 0, kind: 1, dims: "" })
+            a.need_image_dims = true
+            a.status = "attached image #${a.pastes.len()}"
+        }
+        return Act.Stay
+    }
+    if cmd == "/compact" {
+        if a.busy {
+            a.status = "still working — wait for the turn to finish"
+        } else {
+            a.need_compact = true
+            a.status = "compacting the transcript…"
+        }
+        return Act.Stay
+    }
+    if cmd == "/undo" {
+        if a.busy {
+            a.status = "still working — wait for the turn to finish"
+        } else {
+            a.need_undo = true
+            a.rewind_target = 0
+        }
+        return Act.Stay
+    }
+    if cmd == "/rewind" {
+        if a.busy {
+            a.status = "still working — wait for the turn to finish"
+        } else if arg.trim().is_empty() {
+            a.status = "usage: /rewind <turn-number> (see /checkpoints)"
+        } else {
+            let n = std.num.parse_u64(arg.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            if n == 0 {
+                a.status = "rewind: '$arg' is not a turn number"
+            } else {
+                a.need_undo = true
+                a.rewind_target = n
+            }
+        }
+        return Act.Stay
+    }
+    if cmd == "/checkpoints" {
+        a.need_checkpoints = true
+        return Act.Stay
+    }
+    if cmd == "/branch" {
+        if a.busy {
+            a.status = "still working — wait for the turn to finish"
+        } else {
+            a.need_branch = true
+        }
+        return Act.Stay
+    }
+    if cmd == "/find" {
+        let q = arg.trim()
+        if q.is_empty() && a.find_query.is_empty() {
+            a.status = "usage: /find <text> (repeat /find to jump to the next match)"
+        } else {
+            let query: str = if q.is_empty() { a.find_query.clone() } else { q.clone() }
+            do_find(mut a, query)
+        }
+        return Act.Stay
+    }
+    if cmd == "/export" {
+        let parts: Vec<str> = []
+        for p in arg.split(" ") {
+            let t = p.trim()
+            if !t.is_empty() { parts.push(t.clone()) }
+        }
+        let fmt: str = if parts.len() > 0 { parts[0].clone() } else { "md" }
+        if fmt != "md" && fmt != "html" && fmt != "json" {
+            a.status = "usage: /export [md|html|json] [path]"
+        } else {
+            a.export_format = fmt
+            a.export_path = if parts.len() > 1 { parts[1].clone() } else { "" }
+            a.need_export = true
+        }
+        return Act.Stay
+    }
+    if cmd == "/theme" {
+        let mode = arg.trim()
+        let next: str = if mode.is_empty() {
+            if a.cfg.theme == "light" { "dark" } else { "light" }
+        } else if mode == "dark" || mode == "light" {
+            mode.clone()
+        } else {
+            a.status = "usage: /theme [dark|light]"
+            return Act.Stay
+        }
+        a.cfg.theme = next.clone()
+        a.global.theme = next.clone()
+        a.need_save = true
+        a.status = "theme: $next"
+        return Act.Stay
+    }
+    if cmd == "/plan" {
+        let task = arg.trim()
+        if task.is_empty() {
+            a.status = "usage: /plan <task>"
+        } else if a.busy {
+            a.status = "still working — wait for the turn to finish"
+        } else {
+            let full = "Do not modify any files or run mutating commands. Explore the workdir and produce a concise, concrete implementation plan (steps, files, risks) for: ${task}"
+            a.add(Kind.User, "/plan ${task}", "")
+            a.scroll_up = 0
+            a.busy = true
+            a.status = ""
+            a.pending_prompt = .Some(full)
+            return Act.Turn
+        }
         return Act.Stay
     }
     if cmd == "/copy" {
@@ -595,7 +755,7 @@ fn slash(mut a: App, line: str) -> Act {
 pub fn slash_matches(input: str) -> Vec<str> {
     let out: Vec<str> = []
     if !input.starts_with("/") || input.contains(" ") { return out }
-    let all = ["/login", "/logout", "/model", "/reasoning", "/session", "/settings", "/plugins", "/skills", "/mcp", "/resume", "/new", "/copy", "/select", "/help", "/quit", "/exit"]
+    let all = ["/login", "/logout", "/model", "/reasoning", "/session", "/settings", "/plugins", "/skills", "/mcp", "/resume", "/new", "/image", "/compact", "/undo", "/rewind", "/checkpoints", "/branch", "/find", "/export", "/theme", "/plan", "/copy", "/select", "/help", "/quit", "/exit"]
     for c in all { if c == input { out.push(c.clone()) } }
     for c in all { if c != input && c.starts_with(input) { out.push(c.clone()) } }
     out
@@ -639,6 +799,241 @@ pub fn picker_filtered(a: App) -> Vec<str> {
         if f.is_empty() || id.contains(f) { out.push(id.clone()) }
     }
     out
+}
+
+fn conv_height(a: App, w: u64, h: u64) -> u64 {
+    let menu_h = menu_height(a)
+    let help_h = help_height(a, w, h)
+    let below_h: u64 = if menu_h > 0 { menu_h } else if help_h > 0 { help_h } else { 1 }
+    let activity_rows: u64 = if a.busy {
+        if a.tool_cmd.len() > 0 { 2 } else { 1 }
+    } else { 0 }
+    let stage_rows: u64 = if a.slam is .Some(_) { freehand.fx.STAGE_ROWS } else { 0 }
+    let input_h = input_height(a, w)
+    let bottom_h = activity_rows + stage_rows + 1 + input_h + 1 + below_h
+    if h > bottom_h + 1 { h - bottom_h } else { 1 }
+}
+
+fn jump_to_entry(mut a: App, target: u64) {
+    let w = a.cols
+    let h = a.rows
+    if w < 36 || h < 10 { return }
+    let conv_h = conv_height(a, w, h)
+    let content_w = if w > 2 { w - 2 } else { 1 }
+    let lines = build_lines(a, content_w)
+    let total = lines.len()
+    let first_idx: u64 = for j in 0..total {
+        if lines[j].entry == target.to_i64() { break j }
+    } else { 0 }
+    let max_scroll = if total > conv_h { total - conv_h } else { 0 }
+    let target_row = if conv_h > 3 { conv_h / 3 } else { 0 }
+    let want_start = if first_idx > target_row { first_idx - target_row } else { 0 }
+    let clamped = std.num.min(want_start, max_scroll)
+    a.scroll_up = max_scroll - clamped
+}
+
+fn do_find(mut a: App, query: str) {
+    let q = std.text.lower(query.trim())
+    if q.is_empty() { return }
+    let matches: Vec<u64> = []
+    for i in 0..a.entries.len() {
+        let e = a.entries[i]
+        if std.text.lower(e.text).contains(q) || std.text.lower(e.extra).contains(q) {
+            matches.push(i)
+        }
+    }
+    if matches.len() == 0 {
+        a.status = "no matches for '${query}'"
+        return
+    }
+    if a.find_query == query {
+        a.find_pos = (a.find_pos + 1) % matches.len()
+    } else {
+        a.find_query = query.clone()
+        a.find_pos = 0
+    }
+    let idx = matches[a.find_pos]
+    jump_to_entry(mut a, idx)
+    a.status = "match ${a.find_pos + 1} of ${matches.len()} for '${query}' · /find again for next"
+}
+
+fn checkpoint_numbers(session: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    let root = "${session}/checkpoints"
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        if e.name.starts_with("turn-") {
+            let n = std.num.parse_u64(e.name[5..]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            if n > 0 { out.push(n) }
+        }
+    }
+    out.sort()
+    out
+}
+
+fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ok: bool = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn restore_checkpoint(mut a: App, target: u64, explicit: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { freehand.agent.Stop } {
+    let nums = checkpoint_numbers(a.session)
+    if nums.len() == 0 { fail freehand.agent.Stop { message: "no checkpoints saved yet" } }
+    let chosen: u64 = if explicit {
+        let found = false
+        for n in nums { if n == target { found = true } }
+        if !found { fail freehand.agent.Stop { message: "no checkpoint for turn $target (see /checkpoints)" } }
+        target
+    } else {
+        nums[nums.len() - 1]
+    }
+    let dir = "${a.session}/checkpoints/turn-${chosen}"
+    let manifest = freehand.sessions.read_text_opt("${dir}/manifest.txt") ?? ""
+    let lines: Vec<str> = []
+    for l in manifest.split("\n") { if !l.trim().is_empty() { lines.push(l.clone()) } }
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let parts: Vec<str> = []
+        for part in lines[i].split("\t") { parts.push(part.clone()) }
+        if parts.len() >= 3 {
+            let path = parts[1].clone()
+            if parts[0] == "1" {
+                let old = freehand.sessions.read_text_opt("${dir}/${parts[2]}") ?? ""
+                let _ok: bool = try { std.sys.write_text(path, old)?; true } catch { std.sys.IoError { .. } => false }
+            } else {
+                let _ok: bool = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+    }
+    let tr_src = "${dir}/transcript.json"
+    let tr_dst = "${a.session}/transcript.json"
+    let res_src = "${dir}/result.md"
+    let res_dst = "${a.session}/result.md"
+    if freehand.sessions.read_text_opt(tr_src) is .Some(t) {
+        let _ok: bool = try { std.sys.write_text(tr_dst, t)?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        let _ok: bool = try { std.sys.Fs.remove(tr_dst)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    if freehand.sessions.read_text_opt(res_src) is .Some(t) {
+        let _ok: bool = try { std.sys.write_text(res_dst, t)?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        let _ok: bool = try { std.sys.Fs.remove(res_dst)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    for n in nums {
+        if n >= chosen { remove_tree_quiet("${a.session}/checkpoints/turn-${n}") }
+    }
+    match (try resume_session(mut a, a.session.clone())) {
+        .Ok(_) => {},
+        .Err(freehand.agent.Stop { message }) => fail freehand.agent.Stop { message: message },
+    }
+    let verb = if explicit { "rewound to" } else { "undid last turn →" }
+    a.status = "${verb} before turn ${chosen}"
+}
+
+fn copy_file_quiet(from: str, to: str) needs { std.sys.Fs } {
+    if freehand.sessions.read_text_opt(from) is .Some(t) {
+        let _ok: bool = try { std.sys.write_text(to, t)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+fn branch_session(mut a: App) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { freehand.agent.Stop } {
+    let fresh = "${freehand.home_root()}/sessions/s${std.sys.Clock.now()}"
+    let made: bool = try {
+        std.sys.Fs.make_dir_all("${fresh}/log/outputs")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made { fail freehand.agent.Stop { message: "cannot create the branched session directory" } }
+    for name in ["config.json", "prompt.md", "task.md", "transcript.json", "result.md", "usage.json"] {
+        copy_file_quiet("${a.session}/${name}", "${fresh}/${name}")
+    }
+    a.session = fresh.clone()
+    a.cfg.session_id = "ses_${std.text.fmt_hex_u64(std.sys.Clock.now(), 16)}"
+    a.need_save = true
+    let _ok: bool = try { std.sys.write_text("${freehand.home_root()}/last-session", fresh)?; true } catch { std.sys.IoError { .. } => false }
+    a.add(Kind.Info, "branched session → ${fresh}", "")
+    a.status = "branched to ${fresh}"
+}
+
+fn export_session(mut a: App) needs { std.sys.Fs } {
+    let fmt = a.export_format.clone()
+    let ext = fmt.clone()
+    let default_path = if a.cfg.workdir.is_empty() { "fhb-session.${ext}" } else { "${a.cfg.workdir}/fhb-session-${session_short(a.session)}.${ext}" }
+    let path: str = if a.export_path.is_empty() { default_path } else { a.export_path.clone() }
+    let body: str = if fmt == "json" {
+        freehand.sessions.read_text_opt("${a.session}/transcript.json") ?? "[]"
+    } else if fmt == "html" {
+        let esc = copy_transcript_text(a).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>Freeblood session</title><style>body{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;line-height:1.5;background:#f7f7fa;color:#1a1a1f}pre{white-space:pre-wrap;font-family:ui-monospace,monospace}</style></head><body><pre>${esc}</pre></body></html>"
+    } else {
+        "# Freeblood session\n\n- session: ${a.session}\n- model: ${a.cfg.model}\n- provider: ${a.cfg.provider}\n\n${copy_transcript_text(a)}\n"
+    }
+    let wrote: bool = try {
+        std.sys.write_text(path, body)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if wrote {
+        a.status = "exported ${fmt} → ${path}"
+        a.add(Kind.Info, "exported ${fmt} to ${path}", "")
+    } else {
+        a.status = "could not write ${path}"
+    }
+}
+
+fn light_hex(hex: u32) -> u32 {
+    if hex == 0xF5F5F2 { 0x1A1A1F }
+    else if hex == 0x9C9CA1 { 0x55555E }
+    else if hex == 0x55555C { 0xB8B8C2 }
+    else if hex == 0x26262B { 0xECECF2 }
+    else if hex == 0xF43F5E { 0xC81E3D }
+    else if hex == 0x8FB6FF { 0x2563EB }
+    else if hex == 0xFF4D8D { 0xB0265F }
+    else if hex == 0x5CC98B { 0x15803D }
+    else if hex == 0xFF6B6B { 0xB91C1C }
+    else if hex == 0xF2B84B { 0xA16207 }
+    else if hex == 0xEDC27A { 0x92400E }
+    else if hex == 0xFFFFFF { 0x111111 }
+    else if hex == 0x9AD9AE { 0x166534 }
+    else { hex }
+}
+
+fn light_color(c: terminal.Color, is_bg: bool) -> terminal.Color {
+    match c {
+        terminal.Color.Default => if is_bg { terminal.hex_color(0xF7F7FA) } else { terminal.hex_color(0x1A1A1F) },
+        terminal.Color.Rgb { r, g, b } => {
+            let hex = (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
+            let mapped = light_hex(hex)
+            if mapped == hex { terminal.Color.Rgb { r: r, g: g, b: b } } else { terminal.hex_color(mapped) }
+        },
+        _ => c,
+    }
+}
+
+/// Remaps the painted grid's dark palette to a light palette for `/theme light`.
+fn lighten_grid(mut g: terminal.Grid) {
+    let rows = g.rows
+    let cols = g.cols
+    for row in 0..rows {
+        let a: Vec<u64> = []
+        let b: Vec<u64> = []
+        for col in 0..cols {
+            let c = terminal.cell(g, col, row)
+            let st = terminal.cell_style(g, col, row)
+            let fg = light_color(st.fg, false)
+            let bg = light_color(st.bg, true)
+            a.push(c.a)
+            b.push(terminal.pack_cell_b(fg, bg))
+        }
+        let _ = terminal.put_lanes(mut g, row, 0, a, b)
+    }
 }
 
 fn clear_esc_hint(mut a: App) {
@@ -729,6 +1124,14 @@ fn count_newlines(s: str) -> u64 {
 pub fn App.insert_paste(mut a: App, paste: str) {
     if a.modal == MODAL_SESSION { return }
     let raw = paste.replace("\r\n", "\n").replace("\r", "\n")
+    if a.modal == MODAL_NONE && freehand.plugins.enabled(a.cfg, "vision") && !raw.contains("\n") && !raw.trim().contains(" ") && freehand.image.looks_image(raw) {
+        let mut_path = raw.trim().clone()
+        if mut_path.starts_with("file://") { mut_path = mut_path[7..].clone() }
+        a.pastes.push(PasteItem { text: mut_path, chars: 0, kind: 1, dims: "" })
+        a.need_image_dims = true
+        a.status = "attached image #${a.pastes.len()}"
+        return
+    }
     if a.modal == MODAL_NONE && (raw.len() > 240 || count_newlines(raw) >= 3) {
         let body = raw.trim_end().clone()
         if body.is_empty() { return }
@@ -904,6 +1307,29 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                     let (s, c) = insert_at(a.modal_input, a.modal_cursor, ch)
                     a.modal_input = s
                     a.modal_cursor = c
+                }
+                return Act.Stay
+            }
+
+            // ---- approval modal (dangerous bash command) ----
+            if a.modal == MODAL_APPROVAL {
+                if code == terminal.KEY_ESCAPE {
+                    a.approval_decision = Option<str>.Some("n")
+                    a.modal = MODAL_NONE
+                    a.status = "denied"
+                    return Act.Stay
+                }
+                if code == terminal.KEY_ENTER || code == 'y' || code == 'Y' {
+                    a.approval_decision = Option<str>.Some("y")
+                    a.modal = MODAL_NONE
+                    a.status = "allowed"
+                    return Act.Stay
+                }
+                if code == 'n' || code == 'N' {
+                    a.approval_decision = Option<str>.Some("n")
+                    a.modal = MODAL_NONE
+                    a.status = "denied"
+                    return Act.Stay
                 }
                 return Act.Stay
             }
@@ -1205,6 +1631,30 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                     a.pastes.clear()
                     return Act.Stay
                 }
+                let ctrl_r: u32 = 'r'
+                if code == ctrl_r {
+                    if a.history.len() > 0 {
+                        let q = std.text.lower(a.input.trim())
+                        let start_i: i64 = if a.hist_index >= 0 { a.hist_index - 1 } else { a.history.len().to_i64() - 1 }
+                        let i: i64 = start_i
+                        let found = false
+                        while i >= 0 {
+                            let h = a.history[i.to_u64()]
+                            if q.is_empty() || std.text.lower(h).contains(q) {
+                                a.input = h.clone()
+                                a.cursor = a.input.len()
+                                a.hist_index = i
+                                let pos = i + 1
+                                a.status = "history ${pos}/${a.history.len()} · Ctrl+R for older"
+                                found = true
+                                break
+                            }
+                            i -= 1
+                        }
+                        if !found { a.status = "no older history match" }
+                    }
+                    return Act.Stay
+                }
                 if code == ctrl_y {
                     let text = last_assistant_text(a)
                     if text.is_empty() {
@@ -1340,6 +1790,17 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                 }
                 let full = expand_prompt(line, a.pastes)
                 let shown = display_prompt(line, a.pastes)
+                if a.history.len() == 0 || a.history[a.history.len() - 1] != line {
+                    a.history.push(line.clone())
+                    if a.history.len() > 200 {
+                        let kept: Vec<str> = []
+                        for i in (a.history.len() - 200)..a.history.len() { kept.push(a.history[i].clone()) }
+                        a.history = move kept
+                    }
+                    a.need_history_save = true
+                }
+                a.hist_index = -1
+                a.hist_draft = ""
                 a.input = ""
                 a.cursor = 0
                 a.menu_index = 0
@@ -1362,6 +1823,7 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                 a.cursor = c
                 a.menu_index = 0
                 a.file_index = 0
+                a.hist_index = -1
                 if !a.files_loaded && at_token_start(a.input, a.cursor) >= 0 { a.need_files = true }
                 return Act.Stay
             }
@@ -1371,6 +1833,7 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                 a.cursor = c
                 a.menu_index = 0
                 a.file_index = 0
+                a.hist_index = -1
                 if !a.files_loaded && at_token_start(a.input, a.cursor) >= 0 { a.need_files = true }
                 return Act.Stay
             }
@@ -1395,10 +1858,36 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                 return Act.Stay
             }
             if code == terminal.KEY_UP {
+                if a.history.len() > 0 && (a.input.is_empty() || a.hist_index >= 0) {
+                    if a.hist_index < 0 {
+                        a.hist_draft = a.input.clone()
+                        a.hist_index = a.history.len().to_i64() - 1
+                    } else if a.hist_index > 0 {
+                        a.hist_index -= 1
+                    }
+                    let idx = std.num.max(a.hist_index, 0i64).to_u64()
+                    a.input = a.history[idx].clone()
+                    a.cursor = a.input.len()
+                    a.file_index = 0
+                    a.hist_index = idx.to_i64()
+                    return Act.Stay
+                }
                 a.scroll_up += 1
                 return Act.Stay
             }
             if code == terminal.KEY_DOWN {
+                if a.hist_index >= 0 {
+                    if a.hist_index + 1 < a.history.len().to_i64() {
+                        a.hist_index += 1
+                        a.input = a.history[a.hist_index.to_u64()].clone()
+                        a.cursor = a.input.len()
+                    } else {
+                        a.hist_index = -1
+                        a.input = a.hist_draft.clone()
+                        a.cursor = a.input.len()
+                    }
+                    return Act.Stay
+                }
                 if a.scroll_up > 0 { a.scroll_up -= 1 }
                 return Act.Stay
             }
@@ -1418,6 +1907,7 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                 a.cursor = c
                 a.menu_index = 0
                 a.file_index = 0
+                a.hist_index = -1
                 if !a.files_loaded && at_token_start(a.input, a.cursor) >= 0 { a.need_files = true }
             }
             Act.Stay
@@ -1573,6 +2063,16 @@ fn spinner_glyph(frame: u64) -> str {
 fn help_text() -> str {
     "/login [provider]  choose a provider (or name one), save its API key (hidden) and fetch models
 /plugins [name]    toggle plugins in settings, or toggle NAME directly\n/logout            remove the stored API key\n/model [name]      pick a model from a list, or switch to NAME\n/reasoning [level] set or cycle reasoning effort: low, medium, high, max (Shift+Tab cycles)\n/session           session info, context breakdown, cache rate and token totals
+/compact           summarize the transcript to free context
+/undo              restore the session to before the last turn (transcript + edited files)
+/rewind N          restore to before turn N (see /checkpoints)
+/checkpoints       list saved turn checkpoints
+/branch            fork the current session into a new one
+/find [text]       find text in the transcript (repeat for the next match)
+/export [md|html|json] [path]  export the conversation to a file
+/theme [dark|light]  switch the TUI theme
+/plan <task>       ask for a plan only (no file changes)
+/image <path>      attach an image (vision models)
 /copy [last|all|thinking]  copy the last reply, the whole transcript or thinking to the clipboard
 /select            toggle mouse selection mode (native drag-select; F2 also toggles)\n/settings          thinking on/off, effort and plugin toggles\n/skills            list the skills found locally and globally\n/mcp               list the configured MCP servers\n/resume [id]       resume an earlier session (picks from a list)
 /new               start a fresh session (same provider and key)\n/help              this list\n/quit              leave (also /exit, Ctrl-C, or Esc twice)\nanything else is sent to the model as your next message\nkeys: Enter send · Shift+Tab cycles reasoning · Up/PgUp or wheel scroll · Tab completes commands · ? shortcuts · Esc Esc quits"
@@ -1998,7 +2498,11 @@ fn expand_prompt(typed: str, pastes: Vec<PasteItem>) -> str {
     for i in 0..pastes.len() {
         let p = pastes[i]
         if !out.is_empty() { out.push("\n\n") }
-        out.push("--- pasted #${i + 1} (${fmt_num(p.chars)} chars) ---\n${p.text}")
+        if p.kind == 1 {
+            out.push("--- image #${i + 1} (${p.dims}) ---\n[image #${i + 1}: ${p.text}]")
+        } else {
+            out.push("--- pasted #${i + 1} (${fmt_num(p.chars)} chars) ---\n${p.text}")
+        }
     }
     out
 }
@@ -2008,7 +2512,12 @@ fn display_prompt(typed: str, pastes: Vec<PasteItem>) -> str {
     let out = typed.clone()
     for i in 0..pastes.len() {
         if !out.is_empty() { out.push(" ") }
-        out.push("▣ #${i + 1} · ${fmt_num(pastes[i].chars)} chars")
+        if pastes[i].kind == 1 {
+            let d: str = if pastes[i].dims.is_empty() { "image" } else { pastes[i].dims.clone() }
+            out.push("🖼 #${i + 1} · ${d}")
+        } else {
+            out.push("▣ #${i + 1} · ${fmt_num(pastes[i].chars)} chars")
+        }
     }
     out
 }
@@ -2020,7 +2529,12 @@ fn paste_chip_rows(a: App, w: u64) -> Vec<str> {
     let limit = if w > 8 { w - 4 } else { 10 }
     let cur = ""
     for i in 0..a.pastes.len() {
-        let chip = " ▣ #${i + 1} · ${fmt_num(a.pastes[i].chars)} chars "
+        let chip: str = if a.pastes[i].kind == 1 {
+            let d: str = if a.pastes[i].dims.is_empty() { "image" } else { a.pastes[i].dims.clone() }
+            " 🖼 #${i + 1} · ${d} "
+        } else {
+            " ▣ #${i + 1} · ${fmt_num(a.pastes[i].chars)} chars "
+        }
         if !cur.is_empty() && width_of(cur) + width_of(chip) + 1 > limit {
             rows.push(cur.clone())
             cur = ""
@@ -2194,6 +2708,8 @@ fn paint_activity(mut g: terminal.Grid, a: App, y: u64, w: u64, now_ns: u64) {
     let last_streaming_text = a.entries.len() > 0 && a.entries[a.entries.len() - 1].kind is Kind.Assistant && a.entries[a.entries.len() - 1].streaming
     let doing: str = if a.fetching {
         "Fetching models"
+    } else if a.compacting {
+        "Compacting"
     } else if a.tool_cmd.len() > 0 {
         "Running"
     } else if last_streaming_text {
@@ -2468,6 +2984,16 @@ fn command_desc(cmd: str) -> str {
     else if cmd == "/model" { "pick a model from a list" }
     else if cmd == "/reasoning" { "set or cycle reasoning effort: low, medium, high, max (Shift+Tab cycles)" }
     else if cmd == "/session" { "session info, context breakdown, cache rate and token totals" }
+    else if cmd == "/image" { "attach an image file (vision models)" }
+    else if cmd == "/compact" { "summarize the transcript to free context" }
+    else if cmd == "/undo" { "restore before the last turn" }
+    else if cmd == "/rewind" { "restore before turn N" }
+    else if cmd == "/checkpoints" { "list turn checkpoints" }
+    else if cmd == "/branch" { "fork the current session" }
+    else if cmd == "/find" { "find text in the transcript" }
+    else if cmd == "/export" { "export the conversation (md/html/json)" }
+    else if cmd == "/theme" { "switch dark/light theme" }
+    else if cmd == "/plan" { "ask for a plan only (no changes)" }
     else if cmd == "/copy" { "copy last reply / transcript / thinking to the clipboard" }
     else if cmd == "/select" { "toggle mouse selection mode (drag-select & copy)" }
     else if cmd == "/settings" { "thinking, reasoning effort and plugins" }
@@ -2674,7 +3200,7 @@ fn paint_footer(mut g: terminal.Grid, a: App, y: u64, w: u64, now_ns: u64) {
     }
 }
 
-const SETTINGS_ROWS: u64 = 8
+const SETTINGS_ROWS: u64 = 10
 const EFFORTS: [str; 4] = ["low", "medium", "high", "max"]
 
 fn setting_label(row: u64) -> str {
@@ -2686,6 +3212,8 @@ fn setting_label(row: u64) -> str {
         4 => "plugin: skills (.agent/skills catalogue)",
         5 => "plugin: mcp (MCP servers note)",
         6 => "plugin: web (web_search + web_fetch tools)",
+        7 => "plugin: vision (image paste/vision + screenshot tool)",
+        8 => "plugin: agents (task tool: subagent sessions)",
         _ => "plugin: meter (per-turn meter note)",
     }
 }
@@ -2698,6 +3226,8 @@ fn setting_plugin(row: u64) -> str {
         4 => "skills",
         5 => "mcp",
         6 => "web",
+        7 => "vision",
+        8 => "agents",
         _ => "meter",
     }
 }
@@ -3131,6 +3661,24 @@ fn paint_session(mut g: terminal.Grid, a: App, conv_top: u64, conv_h: u64, w: u6
     }
 }
 
+fn paint_approval(mut g: terminal.Grid, a: App, conv_top: u64, conv_h: u64, w: u64) {
+    if conv_h < 4 { return }
+    let base = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
+    for y in conv_top..conv_top + conv_h {
+        terminal.clear_rect(mut g, terminal.rect(0, y, w, 1), base)
+    }
+    let _ = terminal.put_str(mut g, 1, conv_top, " ⚠ approval required", freehand.fx.style(freehand.fx.WARN, terminal.ATTR_BOLD))
+    let hint = "dangerous bash command · y / Enter allow · n / Esc deny"
+    let _ = terminal.put_str_clipped(mut g, 1, conv_top + 1, w - 2, "  $hint", freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+    let wrap_w = if w > 6 { w - 4 } else { 1 }
+    let mut_y = conv_top + 3
+    for line in wrap_text(a.approval_command, wrap_w) {
+        if mut_y >= conv_top + conv_h { break }
+        let _ = terminal.put_str_clipped(mut g, 2, mut_y, w - 4, line, freehand.fx.style(freehand.fx.SHELL, terminal.ATTR_BOLD))
+        mut_y += 1
+    }
+}
+
 fn paint_resume(mut g: terminal.Grid, a: App, conv_top: u64, conv_h: u64, w: u64) {
     if conv_h < 4 { return }
     let base = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
@@ -3395,7 +3943,10 @@ pub fn paint(mut g: terminal.Grid, a: App, now_ns: u64) {
         paint_session(mut g, a, 0, conv_h, w)
     } else if a.modal == MODAL_PROVIDERS {
         paint_providers(mut g, a, 0, conv_h, w)
+    } else if a.modal == MODAL_APPROVAL {
+        paint_approval(mut g, a, 0, conv_h, w)
     }
+    if a.cfg.theme == "light" { lighten_grid(mut g) }
 }
 
 fn width_of(s: str) -> u64 { s.str_width() }
@@ -3469,7 +4020,7 @@ fn send_ev(sink: std.sync.Sink<freehand.events.Event>, kind: u8, text: str, extr
 }
 
 /// One background job: a full agent turn (kind 1) or a model-list fetch (kind 2).
-fn worker_job(job: Job, sink: std.sync.Sink<freehand.events.Event>)
+fn worker_job(job: Job, sink: std.sync.Sink<freehand.events.Event>, interactive: bool)
     needs {
         std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio,
         http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
@@ -3509,9 +4060,19 @@ fn worker_job(job: Job, sink: std.sync.Sink<freehand.events.Event>)
         }
         return
     }
+    if kind == 3 {
+        let outcome: std.Result<str, freehand.agent.Stop> = provide { http.ClientFetch(fetch) } {
+            try freehand.agent.compact(cfg, key, session)
+        }
+        match outcome {
+            .Ok(msg) => send_ev(sink, EV_COMPACT_DONE, msg, ""),
+            .Err(freehand.agent.Stop { message }) => send_ev(sink, EV_COMPACT_FAILED, message, ""),
+        }
+        return
+    }
     let reporter = freehand.events.to_ui(move sink.share())
     let outcome: std.Result<str, freehand.agent.Stop> = provide { http.ClientFetch(fetch), http.tls.Live } {
-        try freehand.agent.run(cfg, key, session, prompt, reporter)
+        try freehand.agent.run(cfg, key, session, prompt, reporter, interactive)
     }
     freehand.events.Reporter.release(reporter)
     match outcome {
@@ -3713,6 +4274,17 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
     let app = App.new(session_in, cfg_in, global_in)
     app.cols = ws.ws_col.to_u64()
     app.rows = ws.ws_row.to_u64()
+    let hist_raw = freehand.sessions.read_text_opt("${freehand.home_root()}/history") ?? ""
+    for line in hist_raw.split("\n") {
+        let t = line.trim()
+        if !t.is_empty() { app.history.push(t.clone()) }
+    }
+    if app.history.len() > 200 {
+        let drop_n = app.history.len() - 200
+        let kept: Vec<str> = []
+        for i in drop_n..app.history.len() { kept.push(app.history[i].clone()) }
+        app.history = move kept
+    }
     let buf: [u8; 512] = [0; 512]
     let events: Vec<terminal.Event> = Vec.with_capacity<terminal.Event>(32)
     let handles = Vec.new_linear<std.tasks.Task<u8, std.tasks.NoError>>()
@@ -3762,6 +4334,106 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                     app.files = load_files(app.cfg.workdir)
                     app.files_loaded = true
                 }
+                dirty = true
+            }
+            if app.need_image_dims {
+                app.need_image_dims = false
+                for i in 0..app.pastes.len() {
+                    if app.pastes[i].kind == 1 && app.pastes[i].dims.is_empty() {
+                        let d = freehand.image.dims(app.pastes[i].text)
+                        app.pastes[i].dims = if d.is_empty() { "missing" } else { d }
+                    }
+                }
+                dirty = true
+            }
+            if app.need_history_save {
+                app.need_history_save = false
+                let _ok: bool = try {
+                    std.sys.write_text("${freehand.home_root()}/history", std.text.join(app.history, "\n"))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            if app.approval_decision is .Some(dec) {
+                let decision = dec.clone()
+                app.approval_decision = Option<str>.None
+                let _ok: bool = try {
+                    std.sys.write_text("${app.session}/approval_decision", decision)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                dirty = true
+            }
+            if app.need_compact {
+                app.need_compact = false
+                if !app.busy {
+                    app.busy = true
+                    app.compacting = true
+                    app.started_ns = std.sys.Clock.now()
+                    let key = freehand.api_key(app.cfg)
+                    let has_key = key is .Some(_)
+                    let key_val: str = key.clone() ?? ""
+                    app.cfg = freehand.web.prepare(app.cfg)
+                    turn_box.set(Job {
+                        kind: 3,
+                        prompt: "",
+                        session: app.session.clone(),
+                        cfg_json: job_cfg_json(app),
+                        key: key_val.clone(),
+                        has_key: has_key,
+                        login: false,
+                    })
+                    let t = fork {
+                        worker_job(turn_box.get(), sink, true)
+                        0u8
+                    }
+                    handles.push_linear(move t)
+                    dirty = true
+                }
+            }
+            if app.need_reload {
+                app.need_reload = false
+                match (try resume_session(mut app, app.session.clone())) {
+                    .Ok(_) => {},
+                    .Err(freehand.agent.Stop { message }) => { app.add(Kind.Error, message, "") },
+                }
+                dirty = true
+            }
+            if app.need_undo {
+                app.need_undo = false
+                let target = app.rewind_target
+                app.rewind_target = 0
+                match (try restore_checkpoint(mut app, target, target > 0)) {
+                    .Ok(_) => {},
+                    .Err(freehand.agent.Stop { message }) => { app.add(Kind.Error, message, ""); app.status = "" },
+                }
+                dirty = true
+            }
+            if app.need_branch {
+                app.need_branch = false
+                match (try branch_session(mut app)) {
+                    .Ok(_) => {},
+                    .Err(freehand.agent.Stop { message }) => { app.add(Kind.Error, message, "") },
+                }
+                dirty = true
+            }
+            if app.need_checkpoints {
+                app.need_checkpoints = false
+                let nums = checkpoint_numbers(app.session)
+                if nums.len() == 0 {
+                    app.add(Kind.Info, "no checkpoints saved yet (one is saved before each turn)", "")
+                } else {
+                    let text = "checkpoints (restore with /rewind N):"
+                    for n in nums { text.push("\n  turn $n") }
+                    app.add(Kind.Info, text, "")
+                }
+                dirty = true
+            }
+            if app.need_export {
+                app.need_export = false
+                export_session(mut app)
                 dirty = true
             }
             if app.need_resume {
@@ -3826,7 +4498,7 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                     login: app.login_pending,
                 })
                 let t = fork {
-                    worker_job(fetch_box.get(), sink)
+                    worker_job(fetch_box.get(), sink, false)
                     0u8
                 }
                 handles.push_linear(move t)
@@ -3838,6 +4510,14 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                 app.started_ns = std.sys.Clock.now()
                 app.cfg = freehand.web.prepare(app.cfg)
                 app.cfg.context_extra = freehand.context.build(app.cfg)
+                if app.cfg.mcp_native && freehand.plugins.enabled(app.cfg, "mcp") {
+                    let mfetch = freehand.fetch_config(app.cfg)
+                    provide { http.ClientFetch(mfetch) } {
+                        app.cfg.mcp_native_tools = freehand.mcp.native_tools(app.cfg)
+                    }
+                } else {
+                    app.cfg.mcp_native_tools = []
+                }
                 let key = freehand.api_key(app.cfg)
                 let has_key = key is .Some(_)
                 let key_val: str = key.clone() ?? ""
@@ -3851,7 +4531,7 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                     login: false,
                 })
                 let t = fork {
-                    worker_job(turn_box.get(), sink)
+                    worker_job(turn_box.get(), sink, true)
                     0u8
                 }
                 handles.push_linear(move t)
@@ -4207,7 +4887,7 @@ test "wrap_text breaks long lines and keeps short ones" {
 
 test "slash menu matches commands, exact match first" {
     let all = slash_matches("/")
-    assert all.len() == 16
+    assert all.len() == 26
     let lo = slash_matches("/lo")
     assert lo == ["/login", "/logout"]
     let mo = slash_matches("/model")
@@ -4485,4 +5165,67 @@ test "resume modal filters, moves and picks a session" {
     assert a.modal == MODAL_NONE
     assert a.resume_target == .Some("/x/s1")
     assert a.resume_filter == ""
+}
+
+test "prompt history: Up/Down recall and Ctrl+R search" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    a.history = ["first prompt", "second prompt"]
+    let up = terminal.Event.Key { code: terminal.KEY_UP, mods: 0, kind: terminal.KEY_PRESS }
+    let down = terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0, kind: terminal.KEY_PRESS }
+    let _ = a.on_key(up, "", 0)
+    assert a.input == "second prompt"
+    let _ = a.on_key(up, "", 0)
+    assert a.input == "first prompt"
+    let _ = a.on_key(down, "", 0)
+    assert a.input == "second prompt"
+    let _ = a.on_key(down, "", 0)
+    assert a.input == "" && a.hist_index == -1
+    a.input = "first"
+    a.cursor = 5
+    let ctrl_r = terminal.Event.Key { code: 114u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    let _ = a.on_key(ctrl_r, "", 0)
+    assert a.input == "first prompt"
+}
+
+test "slash /image /theme /plan /find" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }
+    a.insert_paste("/image /tmp/pic.png")
+    let _ = a.on_key(enter, "", 0)
+    assert a.pastes.len() == 1 && a.pastes[0].kind == 1 && a.pastes[0].text == "/tmp/pic.png"
+    assert a.need_image_dims
+    a.pastes.clear()
+    a.insert_paste("/theme light")
+    let _ = a.on_key(enter, "", 0)
+    assert a.cfg.theme == "light" && a.global.theme == "light"
+    a.insert_paste("/theme")
+    let _ = a.on_key(enter, "", 0)
+    assert a.cfg.theme == "dark"
+    a.add(Kind.User, "needle here", "")
+    a.add(Kind.Assistant, "other text", "")
+    a.cols = 80
+    a.rows = 24
+    a.insert_paste("/find needle")
+    let _ = a.on_key(enter, "", 0)
+    assert a.status.contains("match 1 of 1")
+    a.insert_paste("/plan add tests")
+    let act = a.on_key(enter, "", 0)
+    assert act is Act.Turn
+    assert a.busy
+    let prompt = a.pending_prompt ?? ""
+    assert prompt.contains("implementation plan") && prompt.contains("add tests")
+}
+
+test "export writes markdown to disk" {
+    provide { std.sys.SystemFs } {
+        let a = App.new("/tmp/s", freehand.config.Config { model: "m", provider: "p" }, freehand.config.Config {})
+        a.add(Kind.User, "hello export", "")
+        a.add(Kind.Assistant, "answer export", "")
+        a.export_format = "md"
+        a.export_path = "/tmp/opencode/fhb-export-unit.md"
+        export_session(mut a)
+        let text = std.sys.Fs.read_text("/tmp/opencode/fhb-export-unit.md") ?? ""
+        assert text.contains("# Freeblood session")
+        assert text.contains("hello export") && text.contains("answer export")
+    }
 }

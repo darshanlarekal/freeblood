@@ -40,6 +40,8 @@ pub struct Error {
 pub struct ToolInfo {
     pub name: str,
     pub description: str,
+    pub properties: Map<str, freehand.wire.Prop> = Map.new<str, freehand.wire.Prop>(),
+    pub required: Vec<str> = [],
 }
 
 pub fn quote(s: str) -> str {
@@ -191,7 +193,43 @@ fn parse_tools(reply: str) -> std.Result<Vec<ToolInfo>, Error> {
             let .Some(t) = step else { break }
             let name = std.json.Cursor.opt_str(t, "name")? ?? ""
             let desc = std.json.Cursor.opt_str(t, "description")? ?? ""
-            if !name.is_empty() { out.push(ToolInfo { name: name, description: desc }) }
+            let props: Map<str, freehand.wire.Prop> = Map.new<str, freehand.wire.Prop>()
+            let required: Vec<str> = []
+            match std.json.Cursor.opt_field(t, "inputSchema")? {
+                .Some(schema) => {
+                    match std.json.Cursor.opt_field(schema, "properties")? {
+                        .Some(plist) => {
+                            let pit = plist
+                            loop {
+                                let ps = std.json.Cursor.next_field(mut pit)?
+                                let .Some(f) = ps else { break }
+                                let pname = std.bytes.to_str(f.key_raw) ?? ""
+                                if pname.is_empty() { continue }
+                                let pv = f.value
+                                let pkind = std.json.Cursor.opt_str(pv, "type")? ?? "string"
+                                let pdesc = std.json.Cursor.opt_str(pv, "description")?
+                                props.insert(pname, freehand.wire.Prop { kind: pkind, description: pdesc })
+                            }
+                        },
+                        .None => {},
+                    }
+                    match std.json.Cursor.opt_field(schema, "required")? {
+                        .Some(rlist) => {
+                            let rit = rlist
+                            loop {
+                                let rs = std.json.Cursor.next_elem(mut rit)?
+                                let .Some(re) = rs else { break }
+                                required.push(std.json.Cursor.as_str(re)?)
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            if !name.is_empty() {
+                out.push(ToolInfo { name: name, description: desc, properties: move props, required: move required })
+            }
         }
         std.Result<Vec<ToolInfo>, Error>.Ok(move out)
     } catch {
@@ -509,6 +547,32 @@ pub fn list_tools(spec: Server, timeout_ns: u64) -> std.Result<Vec<ToolInfo>, Er
     } else {
         stdio_list_tools(spec, timeout_ns)
     }
+}
+
+/// ToolDefs for every configured MCP server's tools, named `mcp__<server>__<tool>` (for
+/// `mcp_native` mode). Called where Env/Process/HTTP are available, before the worker forks.
+pub fn native_tools(cfg: freehand.config.Config) -> Vec<freehand.wire.ToolDef> needs { std.sys.Process, std.sys.Env, http.Client } {
+    let out: Vec<freehand.wire.ToolDef> = []
+    for spec in cfg.mcp_servers {
+        let tools = match list_tools(spec, 12_000_000_000) {
+            .Ok(t) => t,
+            .Err(_) => [],
+        }
+        for t in tools {
+            let def_name = "mcp__${spec.name}__${t.name}"
+            out.push(freehand.wire.ToolDef {
+                function: freehand.wire.ToolFn {
+                    name: def_name,
+                    description: "[MCP ${spec.name}] ${t.description}",
+                    parameters: freehand.wire.Params {
+                        properties: t.properties.clone(),
+                        required: t.required.clone(),
+                    },
+                },
+            })
+        }
+    }
+    out
 }
 
 pub fn call_tool(spec: Server, tool: str, args_json: str, timeout_ns: u64) -> std.Result<str, Error> needs { std.sys.Process, std.sys.Env, http.Client } {

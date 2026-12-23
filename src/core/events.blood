@@ -18,6 +18,10 @@ pub const TEXT_DELTA: u8 = 9
 /// Cumulative token usage for /session: prompt, completion, cached, last prompt, last cached,
 /// turns, calls, bash calls (space-separated numbers in `text`; cost text in `extra`).
 pub const USAGE: u8 = 14
+/// A harness notice for the transcript (compaction, fallback model, context warning).
+pub const NOTICE: u8 = 15
+/// The agent wants approval for a dangerous command (`approval: "ask"`): `text` is the command.
+pub const APPROVAL: u8 = 16
 
 /// One progress event. `text` is the main payload; `extra` carries the tool output for TOOL_END.
 @derive(std.Show)
@@ -97,6 +101,16 @@ pub fn Reporter.tool_end(r: Reporter, summary: str, output: str) {
 /// The meter after a model call: context tokens and cost for the footer.
 pub fn Reporter.meter(r: Reporter, tokens: u64, cost_text: str) {
     if r.sink is .Some(_) { r.emit(METER, "$tokens", cost_text) }
+}
+
+/// A harness notice (auto-compaction, fallback model, context warning).
+pub fn Reporter.notice(r: Reporter, text: str) {
+    if r.sink is .Some(_) { r.emit(NOTICE, text, "") }
+}
+
+/// Asks the UI to approve a dangerous command.
+pub fn Reporter.approval(r: Reporter, command: str) {
+    if r.sink is .Some(_) { r.emit(APPROVAL, command, "") }
 }
 
 /// Cumulative usage totals after a model call (for `/session`).

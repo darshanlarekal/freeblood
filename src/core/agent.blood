@@ -105,11 +105,246 @@ fn edited_transcript(path: str, last_written: str) -> Option<(Vec<freehand.wire.
     Option<(Vec<freehand.wire.Msg>, str)>.Some((items, raw))
 }
 
+fn shell_quote(s: str) -> str {
+    "'${s.replace("'", "'\\''")}'"
+}
+
+fn count_lines(s: str) -> u64 {
+    if s.is_empty() { return 0 }
+    let n: u64 = 1
+    for i in 0..s.len() {
+        if s.byte(i) == 10 { n += 1 }
+    }
+    n
+}
+
+fn is_dangerous(command: str) -> bool {
+    let low = std.text.lower(command)
+    low.contains("rm -rf") || low.contains("rm -fr") || low.contains("sudo ")
+        || low.contains("mkfs") || low.contains("dd if=") || low.contains("shutdown")
+        || low.contains("reboot") || low.contains(":(){") || low.contains("git push --force")
+        || low.contains("git reset --hard") || low.contains("chmod -r 777")
+        || low.contains("> /dev/") || (low.contains("curl") && (low.contains("| sh") || low.contains("| bash")))
+}
+
+fn allowed_by_list(cfg: freehand.config.Config, command: str) -> bool {
+    for p in cfg.allow_commands {
+        if !p.is_empty() && command.contains(p) { return true }
+    }
+    false
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ok: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Approval gate for dangerous bash commands. Returns "" when allowed, else the block message.
+/// In interactive mode (`approval: "ask"`) the worker writes `approval_request`, emits APPROVAL
+/// and polls for `approval_decision` written by the UI thread.
+fn check_approval(cfg: freehand.config.Config, command: str, session: str, interactive: bool, reporter: freehand.events.Reporter) -> str needs { std.sys.Clock, std.sys.Fs } {
+    if cfg.approval == "yolo" { return "" }
+    if !is_dangerous(command) { return "" }
+    if allowed_by_list(cfg, command) { return "" }
+    if cfg.approval == "allowlist" {
+        return "blocked by approval policy (allowlist): this command looks dangerous; add a matching substring to allow_commands or set approval: \"yolo\""
+    }
+    if !interactive {
+        return "approval required (approval: ask) but no interactive approver is attached; the command was not run"
+    }
+    let req = "${session}/approval_request"
+    let dec = "${session}/approval_decision"
+    remove_quiet(dec)
+    write_quiet(req, command)
+    reporter.approval(command)
+    let answer = ""
+    loop {
+        if exists(dec) {
+            answer = freehand.sessions.read_text_opt(dec) ?? ""
+            break
+        }
+        std.time.sleep(std.time.Duration { ns: 30_000_000 })
+    }
+    remove_quiet(dec)
+    remove_quiet(req)
+    let a = answer.trim()
+    if a.starts_with("y") || a.starts_with("Y") || a == "1" { "" } else { "denied by the user: the command was not run" }
+}
+
+fn hook_env(event: str, tool: str, command: str, exit_code: i64) -> str {
+    "FHB_EVENT=${shell_quote(event)} FHB_TOOL=${shell_quote(tool)} FHB_COMMAND=${shell_quote(command)} FHB_EXIT=${exit_code} "
+}
+
+/// Runs configured hooks for `event` ("pre_tool", "post_tool", "pre_turn", "post_turn").
+/// Returns (all_ok, last_failure_output).
+fn run_hooks(cfg: freehand.config.Config, p: freehand.agent.Paths, event: str, tool: str, command: str, exit_code: i64, tag: str) -> (bool, str) needs { std.sys.Process, std.sys.Fs } {
+    let ok = true
+    let output = ""
+    let prefix = "${event}:"
+    for h in cfg.hooks {
+        if !h.starts_with(prefix) { continue }
+        let body = h[prefix.len()..].trim()
+        if body.is_empty() { continue }
+        let full = "${hook_env(event, tool, command, exit_code)}${body}"
+        let out = freehand.bash.run(full, 60, cfg.workdir, 4000, "${p.outputs}/hook_${tag}_${event}.txt")
+        if out.exit_code != 0 {
+            ok = false
+            output = out.text
+        }
+    }
+    (ok, output)
+}
+
+fn max_checkpoint(session: str) -> u64 needs { std.sys.Fs } {
+    let root = "${session}/checkpoints"
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => [] }
+    let max: u64 = 0
+    for e in entries {
+        if e.name.starts_with("turn-") {
+            let n = std.num.parse_u64(e.name[5..]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            if n > max { max = n }
+        }
+    }
+    max
+}
+
+fn write_quiet(path: str, text: str) needs { std.sys.Fs } {
+    let _ok: bool = try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Snapshots the session's transcript/result before a user turn, for /undo and /rewind.
+fn make_checkpoint(session: str, seq: u64) -> str needs { std.sys.Fs } {
+    let dir = "${session}/checkpoints/turn-${seq}"
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made { return "" }
+    let tr = "${session}/transcript.json"
+    if exists(tr) { write_quiet("${dir}/transcript.json", freehand.sessions.read_text_opt(tr) ?? "") }
+    let res = "${session}/result.md"
+    if exists(res) { write_quiet("${dir}/result.md", freehand.sessions.read_text_opt(res) ?? "") }
+    write_quiet("${dir}/manifest.txt", "")
+    dir
+}
+
+/// Records the pre-edit contents of `full` in the turn checkpoint (manifest: existed<TAB>path<TAB>backup).
+fn backup_before_edit(ck_dir: str, full: str) needs { std.sys.Fs } {
+    if ck_dir.is_empty() { return }
+    let mpath = "${ck_dir}/manifest.txt"
+    let manifest = freehand.sessions.read_text_opt(mpath) ?? ""
+    let idx = count_lines(manifest)
+    let backup = "f${idx}"
+    let existed = exists(full)
+    let line = if existed {
+        let old = freehand.sessions.read_text_opt(full) ?? ""
+        write_quiet("${ck_dir}/${backup}", old)
+        "1\t${full}\t${backup}\n"
+    } else {
+        "0\t${full}\t\n"
+    }
+    write_quiet(mpath, "${manifest}${line}")
+}
+
+fn summarize_messages(cfg: freehand.config.Config, key: Option<str>, messages: Vec<freehand.wire.Msg>) -> str needs { http.Client, std.sys.Fs } fails { Stop } {
+    let sys = "You are a context compactor. Summarize the conversation so work can continue: goals, decisions, files changed, commands run, important outputs, open questions and key facts. Be concise but complete. Output only the summary."
+    let msgs = messages.clone()
+    msgs.push(freehand.wire.Msg { role: "user", content: .Some("Summarize the conversation above into one compact context block for continuing the work.") })
+    let reply = freehand.provider.call(cfg, key, sys, msgs, []) catch {
+        e => fail Stop { message: freehand.provider.explain(e) },
+    }
+    reply.content.clone() ?? ""
+}
+
+/// `/compact`: replaces the transcript with one summary message written by the model.
+pub fn compact(cfg: freehand.config.Config, key: Option<str>, session: str) -> str
+    needs { std.sys.Fs, http.Client } fails { Stop }
+{
+    let p = paths(session)
+    if !exists(p.transcript) { fail Stop { message: "no transcript to compact" } }
+    let raw = read_or_stop(p.transcript)?
+    let messages: Vec<freehand.wire.Msg> = std.json.decode<Vec<freehand.wire.Msg>>(raw) catch {
+        std.json.Bad { .. } => fail Stop { message: "${p.transcript} is not a valid transcript" },
+    }
+    if messages.len() <= 1 { return "transcript is already small; nothing to compact" }
+    let summary = summarize_messages(cfg, key, messages)?
+    if summary.is_empty() { fail Stop { message: "the model returned an empty summary" } }
+    let compacted: Vec<freehand.wire.Msg> = [
+        freehand.wire.Msg {
+            role: "user",
+            content: .Some("[compacted context · ${messages.len()} messages → summary]\n${summary}"),
+        },
+    ]
+    write_or_stop(p.transcript, std.json.encode(compacted))?
+    "compacted ${messages.len()} messages into ${summary.len()} chars"
+}
+
+fn run_screenshot(cfg: freehand.config.Config, p: freehand.agent.Paths, turn: u64, k: u64) -> freehand.bash.ToolOut needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let path = "${p.outputs}/screenshot_${turn}_${k}_${now}.png"
+    let cmd = "if command -v grim >/dev/null 2>&1; then grim ${shell_quote(path)}; elif command -v gnome-screenshot >/dev/null 2>&1; then gnome-screenshot -f ${shell_quote(path)}; elif command -v scrot >/dev/null 2>&1; then scrot ${shell_quote(path)}; elif command -v import >/dev/null 2>&1; then import -window root ${shell_quote(path)}; else echo 'no screenshot tool found (install grim, gnome-screenshot, scrot or imagemagick)' >&2; exit 127; fi"
+    let out = freehand.bash.run(cmd, 30, cfg.workdir, 4000, "${p.outputs}/screenshot_log_${turn}_${k}.txt")
+    if out.exit_code != 0 { return out }
+    if !exists(path) { return freehand.bash.ToolOut { text: "screenshot failed: file was not created", exit_code: 1 } }
+    let d = freehand.image.dims(path)
+    let dim_txt = if d.is_empty() { "" } else { " (${d})" }
+    freehand.bash.ToolOut { text: "Screenshot saved: ${path}${dim_txt}\n[image #1: ${path}]" }
+}
+
+fn run_task(cfg: freehand.config.Config, p: freehand.agent.Paths, arguments: str, turn: u64, k: u64) -> freehand.bash.ToolOut needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let prompt = tool_arg(arguments, "prompt")
+    if prompt.is_empty() {
+        return freehand.bash.ToolOut { text: "task: prompt is required", exit_code: 1 }
+    }
+    let subdir = "${p.session}/subagents/sub_${std.sys.Clock.now()}"
+    let made: bool = try {
+        std.sys.Fs.make_dir_all("${subdir}/log/outputs")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made { return freehand.bash.ToolOut { text: "task: cannot create subagent session", exit_code: 1 } }
+    let plugins = ""
+    for pl in cfg.plugins {
+        if pl == "agents" { continue }
+        if !plugins.is_empty() { plugins.push(",") }
+        plugins.push(pl)
+    }
+    if plugins.is_empty() { plugins.push("meter") }
+    let self_cmd = if cfg.self_cmd.is_empty() { "fhb" } else { cfg.self_cmd.clone() }
+    let cmd = "${shell_quote(self_cmd)} --provider ${shell_quote(cfg.provider)} --api-base ${shell_quote(cfg.api_base)} --api-style ${shell_quote(cfg.api_style)} --model ${shell_quote(cfg.model)} --workdir ${shell_quote(cfg.workdir)} --plugins ${shell_quote(plugins)} --session ${shell_quote(subdir)} ${shell_quote(prompt)}"
+    freehand.bash.run(cmd, 600, cfg.workdir, cfg.tool_output_max_chars, "${p.outputs}/task_${turn}_${k}.txt")
+}
+
+fn run_mcp_tool(cfg: freehand.config.Config, p: freehand.agent.Paths, name: str, arguments: str, turn: u64, k: u64) -> freehand.bash.ToolOut needs { std.sys.Process, std.sys.Fs } {
+    let rest = name[5..] // after "mcp__"
+    let sep = rest.find("__") catch { std.NotFound { .. } => rest.len() }
+    if sep >= rest.len() {
+        return freehand.bash.ToolOut { text: "mcp: bad tool name $name", exit_code: 1 }
+    }
+    let server = rest[0..sep]
+    let tool = rest[sep + 2..]
+    let self_cmd = if cfg.self_cmd.is_empty() { "fhb" } else { cfg.self_cmd.clone() }
+    let cmd = "${shell_quote(self_cmd)} mcp call ${shell_quote(server)} ${shell_quote(tool)} ${shell_quote(arguments)}"
+    freehand.bash.run(cmd, cfg.bash_timeout_s, cfg.workdir, cfg.tool_output_max_chars, "${p.outputs}/mcp_${turn}_${k}.txt")
+}
+
 /// The one ReAct loop. Sends the conversation to the model, runs the bash calls it makes, appends
 /// their results, and stops at the first reply with no tool call: that reply is the task's result.
 /// Between turns, an edited `transcript.json` on disk replaces the in-memory transcript, so the
 /// model manages its own context.
-pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_prompt: str, reporter: freehand.events.Reporter) -> str
+pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_prompt: str, reporter: freehand.events.Reporter, interactive: bool) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup }
     fails { Stop }
 {
@@ -117,6 +352,9 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
     std.sys.Fs.make_dir_all(p.outputs) catch {
         std.sys.IoError { .. } => fail Stop { message: "cannot create the session directory ${p.session}" },
     }
+    let ck_dir = make_checkpoint(session, max_checkpoint(session) + 1)
+    let pre_turn = run_hooks(cfg, p, "pre_turn", "", user_prompt, 0, "turn")
+    if !pre_turn.0 { reporter.notice("pre_turn hook failed: ${pre_turn.1}") }
 
     // prompt.md is written once, as the paper gives it; from then on the file is the model's own.
     // The prompt plugin owns it: disabled, there is no system message at all.
@@ -157,6 +395,11 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
         "${system}\n\n${extra}"
     }
     let tools: Vec<freehand.wire.ToolDef> = freehand.plugins.tools(cfg)
+    let mut_tools = tools.clone()
+    if cfg.mcp_native && freehand.plugins.enabled(cfg, "mcp") {
+        for td in cfg.mcp_native_tools { mut_tools.push(td.clone()) }
+    }
+    let tools = mut_tools
     let totals_path = "${p.session}/usage.json"
     let totals = if exists(totals_path) {
         let raw = read_or_stop(totals_path)?
@@ -168,6 +411,9 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
     let last_written = std.json.encode(messages.clone())
     write_or_stop(p.transcript, last_written)?
     let saved_len: u64 = messages.len()
+    let last_context: u64 = 0
+    let warned_75 = false
+    let did_compact = false
 
     loop (turn: u64 = 1) {
         if turn > cfg.max_turns {
@@ -187,6 +433,38 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
             .None => {},
         }
 
+        // Context guard: warn once at 75%, auto-compact at compact_at_pct of the window.
+        if cfg.context_window > 0 && last_context > 0 {
+            let pct = last_context * 100 / cfg.context_window
+            if cfg.auto_compact && !did_compact && pct >= cfg.compact_at_pct && messages.len() > 2 {
+                let old_len = messages.len()
+                let summary = summarize_messages(cfg, key, messages) catch {
+                    freehand.agent.Stop { message } => {
+                        reporter.notice("auto-compact failed: $message")
+                        ""
+                    },
+                }
+                if !summary.is_empty() {
+                    let compacted: Vec<freehand.wire.Msg> = [
+                        freehand.wire.Msg {
+                            role: "user",
+                            content: .Some("[compacted context · ${old_len} messages → summary]\n${summary}"),
+                        },
+                    ]
+                    messages = move compacted
+                    last_written = std.json.encode(messages.clone())
+                    write_or_stop(p.transcript, last_written)?
+                    saved_len = messages.len()
+                    did_compact = true
+                    last_context = 0
+                    reporter.notice("auto-compacted context: ${old_len} messages → summary")
+                }
+            } else if pct >= 75 && !warned_75 && !did_compact {
+                warned_75 = true
+                reporter.notice("context at ${pct}% of the window — use /compact or edit transcript.json to shrink it")
+            }
+        }
+
         let reply = freehand.provider.call_stream(
             cfg, key, effective_system, messages, tools,
             |chunk: str, is_thinking: bool| -> bool {
@@ -203,8 +481,11 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
         totals.turns += 1
         totals.calls += 1
         totals.record(reply.usage, cfg.cost_in_per_mtok, cfg.cost_out_per_mtok)
-        let last_context = reply.usage.prompt_tokens
+        last_context = reply.usage.prompt_tokens
         let cost_text: str = if totals.cost_usd > 0.0 { freehand.meter.fmt_cost(totals.cost_usd) } else { "" }
+        if !reply.model_used.is_empty() && reply.model_used != cfg.model {
+            reporter.notice("primary model ${cfg.model} failed; answered with fallback ${reply.model_used}")
+        }
         reporter.meter(last_context, cost_text)
         reporter.usage(totals, cost_text)
         write_or_stop(totals_path, std.json.encode(totals))?
@@ -233,6 +514,8 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
             })
             last_written = std.json.encode(messages.clone())
             write_or_stop(p.transcript, last_written)?
+            let post_turn = run_hooks(cfg, p, "post_turn", "", final_text, 0, "turn")
+            if !post_turn.0 { reporter.notice("post_turn hook failed: ${post_turn.1}") }
             return final_text
         }
 
@@ -246,20 +529,34 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
             let id = reply.calls[k].id.clone()
             let name = reply.calls[k].function.name.clone()
             let arguments = reply.calls[k].function.arguments.clone()
-            let result: freehand.bash.ToolOut = if name == "bash" && freehand.plugins.enabled(cfg, "bash") {
+            let hook_cmd = if name == "bash" { tool_arg(arguments, "command") } else if name == "web_fetch" { tool_arg(arguments, "url") } else { arguments.clone() }
+            let pre = run_hooks(cfg, p, "pre_tool", name, hook_cmd, 0, "t${turn}_c${k}")
+            let mut_result: freehand.bash.ToolOut = freehand.bash.ToolOut { text: "" }
+            if !pre.0 {
+                mut_result = freehand.bash.ToolOut { text: "blocked by pre_tool hook:\n${pre.1}", exit_code: 1 }
+            } else if name == "bash" && freehand.plugins.enabled(cfg, "bash") {
                 let (command, timeout_s) = bash_args(arguments, cfg.bash_timeout_s)
-                reporter.tool_start("$ ${command}")
-                let out = freehand.bash.run(command, timeout_s, cfg.workdir, cfg.tool_output_max_chars, "${p.outputs}/t${turn}_c${k}.txt")
-                let summary: str = if out.timed_out { "timeout" } else { "exit ${out.exit_code}" }
-                reporter.tool_end(summary, out.text)
-                out
+                let blocked = check_approval(cfg, command, p.session, interactive, reporter)
+                if !blocked.is_empty() {
+                    reporter.tool_start("$ ${command}")
+                    reporter.tool_end("blocked", blocked)
+                    mut_result = freehand.bash.ToolOut { text: blocked, exit_code: 1 }
+                } else {
+                    reporter.tool_start("$ ${command}")
+                    let out = freehand.bash.run(command, timeout_s, cfg.workdir, cfg.tool_output_max_chars, "${p.outputs}/t${turn}_c${k}.txt")
+                    let summary: str = if out.timed_out { "timeout" } else { "exit ${out.exit_code}" }
+                    reporter.tool_end(summary, out.text)
+                    mut_result = out
+                }
             } else if name == "edit" && freehand.plugins.enabled(cfg, "edit") {
                 let edit_path = tool_arg(arguments, "path")
+                let full = if edit_path.starts_with("/") { edit_path.clone() } else { "${cfg.workdir}/${edit_path}" }
+                backup_before_edit(ck_dir, full)
                 reporter.tool_start("✎ ${edit_path}")
                 let out = freehand.edit.run(arguments, cfg.workdir)
                 let summary: str = if out.ok { "edited" } else { "failed" }
                 reporter.tool_end(summary, out.text)
-                freehand.bash.ToolOut { text: out.text, exit_code: if out.ok { 0 } else { 1 } }
+                mut_result = freehand.bash.ToolOut { text: out.text, exit_code: if out.ok { 0 } else { 1 } }
             } else if name == "web_search" && freehand.plugins.enabled(cfg, "web") {
                 let query = tool_arg(arguments, "query")
                 let limit = tool_u64(arguments, "limit", cfg.web_max_results)
@@ -280,7 +577,7 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
                     },
                 }
                 reporter.tool_end(summary, body)
-                freehand.bash.ToolOut { text: body, exit_code: if failed { 1 } else { 0 } }
+                mut_result = freehand.bash.ToolOut { text: body, exit_code: if failed { 1 } else { 0 } }
             } else if name == "web_fetch" && freehand.plugins.enabled(cfg, "web") {
                 let url = tool_arg(arguments, "url")
                 reporter.tool_start("↗ ${url}")
@@ -300,16 +597,43 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
                     },
                 }
                 reporter.tool_end(summary, body)
-                freehand.bash.ToolOut { text: body, exit_code: if failed { 1 } else { 0 } }
+                mut_result = freehand.bash.ToolOut { text: body, exit_code: if failed { 1 } else { 0 } }
+            } else if name == "screenshot" && freehand.plugins.enabled(cfg, "vision") {
+                reporter.tool_start("◫ screenshot")
+                let out = run_screenshot(cfg, p, turn, k)
+                let summary = if out.exit_code == 0 { "captured" } else { "failed" }
+                reporter.tool_end(summary, out.text)
+                mut_result = out
+            } else if name == "task" && freehand.plugins.enabled(cfg, "agents") {
+                reporter.tool_start("⚙ subagent")
+                let out = run_task(cfg, p, arguments, turn, k)
+                let summary = if out.exit_code == 0 { "done" } else { "failed" }
+                reporter.tool_end(summary, out.text)
+                mut_result = out
+            } else if name.starts_with("mcp__") && cfg.mcp_native && freehand.plugins.enabled(cfg, "mcp") {
+                reporter.tool_start("⚙ ${name}")
+                let out = run_mcp_tool(cfg, p, name, arguments, turn, k)
+                let summary = if out.exit_code == 0 { "done" } else { "failed" }
+                reporter.tool_end(summary, out.text)
+                mut_result = out
             } else {
-                freehand.bash.ToolOut { text: "unknown tool $name (enabled tools: ${enabled_tool_names(cfg)})" }
+                mut_result = freehand.bash.ToolOut { text: "unknown tool $name (enabled tools: ${enabled_tool_names(cfg)})" }
             }
+            let result = mut_result
+            let post = run_hooks(cfg, p, "post_tool", name, hook_cmd, result.exit_code, "t${turn}_c${k}")
+            if !post.0 { reporter.notice("post_tool hook failed for ${name}: ${post.1}") }
             totals.bash_calls += 1
             messages.push(freehand.wire.Msg {
                 role: "tool",
                 tool_call_id: .Some(id),
-                content: .Some(result.text),
+                content: .Some(result.text.clone()),
             })
+            if result.text.contains("[image #") {
+                messages.push(freehand.wire.Msg {
+                    role: "user",
+                    content: .Some("Image from the ${name} tool:\n${result.text}"),
+                })
+            }
         }
 
         // The model may have edited transcript.json through bash during this turn: keep its version

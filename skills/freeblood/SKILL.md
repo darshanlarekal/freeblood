@@ -49,9 +49,14 @@ reorganize its own context at any time.
 - `web_search` — free search across keyed tiers (Tavily/Exa/Brave/Serper env keys), SearXNG
   (`SEARX_URL`), or keyless Parallel MCP → Exa MCP → Tavily keyless → Wikipedia → DuckDuckGo.
 - `web_fetch` — fetch a URL (redirects followed), HTML converted to readable markdown-ish text.
+- `screenshot` — capture the screen to a PNG and attach it for vision models; `/image <path>`
+  and pasting an image path also attach images.
+- `task` — delegate a self-contained task to a subagent (separate `fhb` session, same
+  provider/model).
 
 MCP servers are called through `bash` using `fhb mcp list | tools <server> | call <server> <tool>
 '<json>'`; the `<mcp>` context block lists the server names and commands, not tool schemas.
+With `mcp_native: true` their tools are also exposed directly as `mcp__<server>__<tool>`.
 Skills are `SKILL.md` directories under `$FHB_HOME/skills`, `~/.agent/skills`,
 `~/.agents/skills`, `<workdir>/.agent/skills` or `<workdir>/.agents/skills` (project overrides
 global); the `<skills>` block lists each name, description and path.
@@ -59,17 +64,20 @@ global); the `<skills>` block lists each name, description and path.
 ## Plugins
 
 Toggleable in `/settings` (or `/plugins [name [on|off]]`), `--plugins`, or `config.json`:
-`prompt`, `bash`, `edit`, `skills`, `mcp`, `web`, `meter` (all on by default). Turning one off
+`prompt`, `bash`, `edit`, `skills`, `mcp`, `web`, `vision`, `agents`, `meter` (all on by default). Turning one off
 removes its tool/block/note from the next request.
 
 ## Providers and config
 
 Presets: `openai`, `opencode-go`, `opencode`, `opencode-go-anthropic`, `opencode-anthropic`,
 `anthropic`, `openrouter`, `deepseek`, `xai`, `groq`, `together`, `mistral`, `gemini`, `ollama`,
-`lmstudio`, `vllm`. `/login` opens a provider picker and stores the API key in the global config
+`lmstudio`, `vllm`, `openai-responses`. `/login` opens a provider picker and stores the API key in the global config
 (`$FHB_HOME/config.json`); `/model` fetches and picks a model. Precedence: `--flag` > session
 `config.json` > global config > preset. Secrets are stripped from session configs. Every request
-carries `reasoning_effort` (low/medium/high/max; `/reasoning`, Shift+Tab).
+carries `reasoning_effort` (low/medium/high/max; `/reasoning`, Shift+Tab). Transient failures are
+retried with backoff and `fallback_models`; `approval` gates dangerous bash (`yolo`/`allowlist`/
+`ask`); `hooks` run `pre_tool`/`post_tool`/`pre_turn`/`post_turn` commands; `auto_compact` warns
+at 75% and compacts at `compact_at_pct`; `theme` is `dark` or `light`.
 
 ## TUI and commands
 
@@ -77,8 +85,11 @@ carries `reasoning_effort` (low/medium/high/max; `/reasoning`, Shift+Tab).
 with a palette, context bar + slam animation when the transcript is edited, activity shimmer,
 command menu, `@` file completion, paste chips for large pastes, multi-line input, collapsible
 thinking/tool output, OSC 8 links, OSC 52 clipboard (`/copy [last|all|thinking]`, Ctrl+Y),
-`/select`/F2 for native mouse selection, `/session` context/cache/token diagnostics, `/skills`,
-`/resume`, `/settings`, `/login`, `/plugins`, `/new`, `/mcp`, `/help`, `/quit`. CLI subcommands:
+`/select`/F2 for native mouse selection, prompt history (↑/↓, Ctrl+R), `/find`, `/export`,
+`/theme`, `/plan`, `/image`, `/compact`, `/undo`, `/rewind`, `/checkpoints`, `/branch`,
+`/session` context/cache/token diagnostics, `/skills`, `/resume`, `/settings`, `/login` provider
+picker, `/plugins`, `/new`, `/mcp`, `/help`, `/quit`. Checkpoints live in
+`<session>/checkpoints/turn-N/`. CLI subcommands:
 `fhb login`, `fhb --list-models`, `fhb mcp ...`, `fhb skills`, `fhb web search|fetch`.
 
 ## Repository layout

@@ -4,7 +4,7 @@ namespace freehand.plugins
 // tool, the edit tool, and the meter note appended after each turn. Disable any in /settings or
 // in config.json (or --plugins / --no-thinking).
 
-pub const ALL: [str; 7] = ["prompt", "bash", "edit", "skills", "mcp", "web", "meter"]
+pub const ALL: [str; 9] = ["prompt", "bash", "edit", "skills", "mcp", "web", "vision", "agents", "meter"]
 
 pub fn desc(name: str) -> str {
     if name == "prompt" { "the ~200-word FreeHand system prompt" }
@@ -13,6 +13,8 @@ pub fn desc(name: str) -> str {
     else if name == "skills" { "the skills catalogue from .agent/skills (local and global)" }
     else if name == "mcp" { "the MCP servers note (fhb mcp tools/call)" }
     else if name == "web" { "the web_search and web_fetch tools (free web search + direct fetch)" }
+    else if name == "vision" { "image paste/vision attachments and the screenshot tool" }
+    else if name == "agents" { "the task tool (delegate to a subagent in a separate session)" }
     else if name == "meter" { "the per-turn meter note in the transcript" }
     else { "" }
 }
@@ -43,6 +45,8 @@ pub fn tools(cfg: freehand.config.Config) -> Vec<freehand.wire.ToolDef> {
         out.push(freehand.wire.web_search_tool())
         out.push(freehand.wire.web_fetch_tool())
     }
+    if enabled(cfg, "vision") { out.push(freehand.wire.screenshot_tool()) }
+    if enabled(cfg, "agents") { out.push(freehand.wire.task_tool()) }
     out
 }
 
@@ -65,17 +69,20 @@ pub fn from_csv(text: str) -> Vec<str> {
 test "plugins enable, disable and keep canonical order" {
     let cfg = freehand.config.Config {}
     assert enabled(cfg, "prompt") && enabled(cfg, "bash") && enabled(cfg, "edit") && enabled(cfg, "meter")
-    assert enabled(cfg, "skills") && enabled(cfg, "mcp") && enabled(cfg, "web")
+    assert enabled(cfg, "skills") && enabled(cfg, "mcp") && enabled(cfg, "web") && enabled(cfg, "vision") && enabled(cfg, "agents")
     set(mut cfg, "edit", false)
     assert !enabled(cfg, "edit") && enabled(cfg, "bash")
-    assert cfg.plugins == ["prompt", "bash", "skills", "mcp", "web", "meter"]
+    assert cfg.plugins == ["prompt", "bash", "skills", "mcp", "web", "vision", "agents", "meter"]
     set(mut cfg, "edit", true)
-    assert cfg.plugins == ["prompt", "bash", "edit", "skills", "mcp", "web", "meter"]
-    assert tools(cfg).len() == 4
+    assert cfg.plugins == ["prompt", "bash", "edit", "skills", "mcp", "web", "vision", "agents", "meter"]
+    assert tools(cfg).len() == 6
     set(mut cfg, "bash", false)
     set(mut cfg, "edit", false)
-    assert tools(cfg).len() == 2
+    assert tools(cfg).len() == 4
     set(mut cfg, "web", false)
+    assert tools(cfg).len() == 2
+    set(mut cfg, "vision", false)
+    set(mut cfg, "agents", false)
     assert tools(cfg).len() == 0
     assert from_csv("meter, bash") == ["bash", "meter"]
     assert from_csv("") == []

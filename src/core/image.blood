@@ -1,0 +1,85 @@
+namespace freehand.image
+
+/// Whether `path` looks like an image file by extension.
+pub fn looks_image(path: str) -> bool {
+    let low = std.text.lower(path.trim())
+    low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".webp") || low.ends_with(".gif")
+}
+
+fn be16(b: [u8], i: u64) -> u64 {
+    if i + 2 > b.len { return 0 }
+    (b[i].to_u64() << 8) | b[i + 1].to_u64()
+}
+
+fn be32(b: [u8], i: u64) -> u64 {
+    if i + 4 > b.len { return 0 }
+    (b[i].to_u64() << 24) | (b[i + 1].to_u64() << 16) | (b[i + 2].to_u64() << 8) | b[i + 3].to_u64()
+}
+
+fn le16(b: [u8], i: u64) -> u64 {
+    if i + 2 > b.len { return 0 }
+    b[i].to_u64() | (b[i + 1].to_u64() << 8)
+}
+
+fn le24(b: [u8], i: u64) -> u64 {
+    if i + 3 > b.len { return 0 }
+    b[i].to_u64() | (b[i + 1].to_u64() << 8) | (b[i + 2].to_u64() << 16)
+}
+
+/// Image width and height from PNG/JPEG/GIF/WebP headers, or (0, 0) when unknown.
+pub fn size_bytes(b: [u8]) -> (u64, u64) {
+    if b.len >= 24 && b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71 {
+        return (be32(b, 16), be32(b, 20))
+    }
+    if b.len >= 10 && b[0] == 71 && b[1] == 73 && b[2] == 70 && b[3] == 56 {
+        return (le16(b, 6), le16(b, 8))
+    }
+    if b.len >= 30 && b[0] == 82 && b[1] == 73 && b[2] == 70 && b[3] == 70 && b[8] == 87 && b[9] == 69 && b[10] == 66 && b[11] == 80 {
+        if b[12] == 86 && b[13] == 80 && b[14] == 56 && b[15] == 88 {
+            return (le24(b, 24) + 1, le24(b, 27) + 1)
+        }
+        if b[12] == 86 && b[13] == 80 && b[14] == 56 && b[15] == 32 {
+            return ((le16(b, 26) & 0x3FFF), (le16(b, 28) & 0x3FFF))
+        }
+        if b[12] == 86 && b[13] == 80 && b[14] == 56 && b[15] == 76 && b.len >= 25 {
+            let w = 1 + (((b[22].to_u64() & 0x3F) << 8) | b[21].to_u64())
+            let h = 1 + (((b[24].to_u64() & 0x0F) << 10) | (b[23].to_u64() << 2) | ((b[22].to_u64() & 0xC0) >> 6))
+            return (w, h)
+        }
+    }
+    if b.len >= 4 && b[0] == 255 && b[1] == 216 {
+        let i: u64 = 2
+        while i + 9 < b.len {
+            if b[i] != 255 { i += 1; continue }
+            let marker = b[i + 1].to_u64()
+            if marker == 216 || marker == 255 { i += 1; continue }
+            if marker == 217 || marker == 218 { break }
+            let seglen = be16(b, i + 2)
+            if seglen < 2 { break }
+            let is_sof = marker >= 192 && marker <= 207 && marker != 196 && marker != 200 && marker != 204
+            if is_sof {
+                return (be16(b, i + 7), be16(b, i + 5))
+            }
+            i += 2 + seglen
+        }
+    }
+    (0, 0)
+}
+
+pub fn size(path: str) -> (u64, u64) needs { std.sys.Fs } {
+    let b = std.sys.Fs.read_regular_bounded(path, 65536) catch { std.sys.IoError { .. } => return (0, 0) }
+    size_bytes(b.view_of())
+}
+
+/// "1568×271" when known, else "".
+pub fn dims(path: str) -> str needs { std.sys.Fs } {
+    let (w, h) = size(path)
+    if w == 0 || h == 0 { return "" }
+    "${w}×${h}"
+}
+
+test "png header size parses" {
+    let png: [u8] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 6, 32, 0, 0, 1, 15, 0, 0, 0, 0]
+    let (w, h) = size_bytes(png)
+    assert w == 1568 && h == 271
+}
