@@ -3119,9 +3119,19 @@ fn tool_label(name: str, arguments: str) -> str {
     if name == "edit" {
         let path = std.json.Cursor.opt_str(c, "path") catch { std.json.Bad { .. } => Option<str>.None } ?? ""
         "✎ ${path}"
+    } else if name == "web_search" {
+        let query = std.json.Cursor.opt_str(c, "query") catch { std.json.Bad { .. } => Option<str>.None } ?? ""
+        "⌕ ${query}"
+    } else if name == "web_fetch" {
+        let url = std.json.Cursor.opt_str(c, "url") catch { std.json.Bad { .. } => Option<str>.None } ?? ""
+        "↗ ${url}"
     } else {
         let cmd = std.json.Cursor.opt_str(c, "command") catch { std.json.Bad { .. } => Option<str>.None } ?? ""
-        "$ ${cmd}"
+        if name != "bash" && cmd.is_empty() {
+            "⚙ ${name}"
+        } else {
+            "$ ${cmd}"
+        }
     }
 }
 
@@ -3197,7 +3207,9 @@ fn resume_session(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys
             }
         } else if m.role == "tool" {
             let t = m.content.clone() ?? ""
-            a.add(Kind.ToolOut, "↳ output", t)
+            let nlines = if t.is_empty() { 0 } else { count_newlines(t) + 1 }
+            let label = if nlines > 0 { "↳ output · ${nlines} lines" } else { "↳ output" }
+            a.add(Kind.ToolOut, label, t)
         }
     }
     a.scroll_up = 0
@@ -3257,7 +3269,9 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
     }
     fails { freehand.agent.Stop }
 {
-    let run_cfg = tui.RunConfig { alt_screen: true, mouse: true, kitty: true, probes: true, title: "fhb" }
+    // probes: false keeps cell-based SGR mouse (1006): enabling pixel mouse (1016) makes clicks
+    // land at (0,0) when the terminal reports no pixel cell size (ioctl xpixel/ypixel = 0).
+    let run_cfg = tui.RunConfig { alt_screen: true, mouse: true, kitty: true, probes: false, title: "fhb" }
     let host = tui.open_host(run_cfg)
     if !host.is_tty() {
         let _ = terminal.Host.close(move host)
