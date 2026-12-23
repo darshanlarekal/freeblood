@@ -167,6 +167,16 @@ pub struct App {
     need_history_save: bool = false,
     need_image_dims: bool = false,
     need_paste_clipboard: bool = false,
+    /// Live subagent view: the subagent session dir being viewed ("" = the main session).
+    viewing_sub: str = "",
+    /// Sessions to return to when leaving subagent views (click-through nesting).
+    session_stack: Vec<str> = [],
+    sub_refresh_ns: u64 = 0,
+    sub_msg_count: u64 = 0,
+    sub_was_running: bool = false,
+    need_sub_back: bool = false,
+    sub_target: Option<str> = Option.None,
+    pending_steer: Option<str> = Option.None,
     copy_pending: Option<str> = Option.None,
     select_mode: bool = false,
     need_mouse_sync: bool = false,
@@ -455,6 +465,14 @@ fn slash(mut a: App, line: str) -> Act {
     }
     if cmd == "/help" {
         a.add(Kind.Info, help_text(), "")
+        return Act.Stay
+    }
+    if cmd == "/back" {
+        if a.viewing_sub.is_empty() && a.session_stack.len() == 0 {
+            a.status = "not viewing a subagent session"
+        } else {
+            a.need_sub_back = true
+        }
         return Act.Stay
     }
     if cmd == "/reasoning" || cmd == "/effort" {
@@ -752,7 +770,7 @@ fn slash(mut a: App, line: str) -> Act {
 pub fn slash_matches(input: str) -> Vec<str> {
     let out: Vec<str> = []
     if !input.starts_with("/") || input.contains(" ") { return out }
-    let all = ["/login", "/logout", "/model", "/reasoning", "/session", "/settings", "/plugins", "/skills", "/mcp", "/resume", "/new", "/compact", "/undo", "/rewind", "/checkpoints", "/branch", "/find", "/export", "/theme", "/plan", "/copy", "/select", "/help", "/quit", "/exit"]
+    let all = ["/login", "/logout", "/model", "/reasoning", "/session", "/settings", "/plugins", "/skills", "/mcp", "/resume", "/new", "/compact", "/undo", "/rewind", "/checkpoints", "/branch", "/back", "/find", "/export", "/theme", "/plan", "/copy", "/select", "/help", "/quit", "/exit"]
     for c in all { if c == input { out.push(c.clone()) } }
     for c in all { if c != input && c.starts_with(input) { out.push(c.clone()) } }
     out
@@ -1729,6 +1747,19 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                     a.status = ""
                     return Act.Stay
                 }
+                if !a.viewing_sub.is_empty() {
+                    if !a.input.is_empty() || a.pastes.len() > 0 {
+                        a.input = ""
+                        a.cursor = 0
+                        a.menu_index = 0
+                        a.pastes.clear()
+                        a.images.clear()
+                        a.status = "input cleared — Esc again returns to the main session"
+                    } else {
+                        a.need_sub_back = true
+                    }
+                    return Act.Stay
+                }
                 if a.esc_ns != 0 && now_ns >= a.esc_ns && now_ns - a.esc_ns <= ESC_QUIT_NS {
                     a.quit = true
                     return Act.Quit
@@ -1844,6 +1875,19 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                     a.cursor = 0
                     a.menu_index = 0
                     return slash(mut a, line)
+                }
+                if !a.viewing_sub.is_empty() && a.sub_was_running {
+                    let shown = display_prompt(line, a.pastes)
+                    let msg = expand_prompt(line, a.pastes, a.images)
+                    a.add(Kind.User, shown, "")
+                    a.pending_steer = Option<str>.Some(msg)
+                    a.input = ""
+                    a.cursor = 0
+                    a.menu_index = 0
+                    a.pastes.clear()
+                    a.images.clear()
+                    a.scroll_up = 0
+                    return Act.Stay
                 }
                 let full = expand_prompt(line, a.pastes, a.images)
                 let shown = display_prompt(line, a.pastes)
@@ -2126,6 +2170,7 @@ fn help_text() -> str {
 /rewind N          restore to before turn N (see /checkpoints)
 /checkpoints       list saved turn checkpoints
 /branch            fork the current session into a new one
+/back              return from a subagent view to the main session
 /find [text]       find text in the transcript (repeat for the next match)
 /export [md|html|json] [path]  export the conversation to a file
 /theme [dark|light]  switch the TUI theme
@@ -3069,6 +3114,7 @@ fn command_desc(cmd: str) -> str {
     else if cmd == "/rewind" { "restore before turn N" }
     else if cmd == "/checkpoints" { "list turn checkpoints" }
     else if cmd == "/branch" { "fork the current session" }
+    else if cmd == "/back" { "return from a subagent view" }
     else if cmd == "/find" { "find text in the transcript" }
     else if cmd == "/export" { "export the conversation (md/html/json)" }
     else if cmd == "/theme" { "switch dark/light theme" }
@@ -3348,6 +3394,38 @@ fn cycle_reasoning(mut a: App) {
 }
 
 /// A left click on the transcript: clicking a thinking block toggles whether it is expanded.
+/// True while the subagent process in `dir` is still running (pid present, no exit code yet).
+fn subagent_running(dir: str) -> bool needs { std.sys.Fs } {
+    let pid = freehand.sessions.read_text_opt("${dir}/pid") ?? ""
+    let exit = freehand.sessions.read_text_opt("${dir}/exit_code") ?? ""
+    !pid.trim().is_empty() && exit.trim().is_empty()
+}
+
+/// The subagent session dir a transcript entry points at via its [subagent: dir] marker, if any.
+fn subagent_dir_hint(e: Entry) -> str {
+    let hay = "${e.text}\n${e.extra}"
+    let marker = "[subagent: "
+    let at: u64 = hay.find(marker) catch { std.NotFound { .. } => hay.len() }
+    if at >= hay.len() { return "" }
+    let rest = hay[at + marker.len()..]
+    let end: u64 = rest.find("]") catch { std.NotFound { .. } => rest.len() }
+    rest[0..end].clone()
+}
+
+/// The subagent id in a live tool line like "⚙ subagent sub_123" (also wait/steer/status/kill).
+fn subagent_id_hint(e: Entry) -> str {
+    let parts: Vec<str> = []
+    for p in e.text.trim().split(" ") {
+        if !p.is_empty() { parts.push(p.clone()) }
+    }
+    if parts.len() == 3 && parts[0] == "⚙" && parts[2].starts_with("sub_") {
+        if parts[1] == "subagent" || parts[1] == "wait" || parts[1] == "steer" || parts[1] == "status" || parts[1] == "kill" {
+            return parts[2].clone()
+        }
+    }
+    ""
+}
+
 fn click_at(mut a: App, row: u32) {
     let w = a.cols
     let h = a.rows
@@ -3377,6 +3455,16 @@ fn click_at(mut a: App, row: u32) {
     let idx = lines[k].entry
     if idx >= 0 && idx.to_u64() < a.entries.len() {
         let i = idx.to_u64()
+        // Clicking a subagent entry switches the view to that subagent's session.
+        let sub_dir = subagent_dir_hint(a.entries[i])
+        if sub_dir.is_empty() {
+            let sub_id = subagent_id_hint(a.entries[i])
+            if !sub_id.is_empty() { sub_dir = "${a.session}/subagents/${sub_id}" }
+        }
+        if !sub_dir.is_empty() && sub_dir != a.session {
+            a.sub_target = Option<str>.Some(sub_dir)
+            return
+        }
         let is_thinking = a.entries[i].kind is Kind.Thinking && !a.entries[i].streaming
         let is_toolout = a.entries[i].kind is Kind.ToolOut
         if is_thinking || is_toolout {
@@ -4205,7 +4293,10 @@ fn resume_session(mut a: App, dir: str, reload_cfg: bool) needs { std.sys.Fs, st
             std.Malformed { .. } => fail freehand.agent.Stop { message: "$cfg_path is not valid UTF-8" },
             std.json.Bad { .. } => fail freehand.agent.Stop { message: "$cfg_path is not valid JSON" },
         }
+        // The real executable path is discovered at startup, not stored per session: keep it.
+        let keep_cmd = a.cfg.self_cmd.clone()
         a.cfg = loaded
+        if !keep_cmd.is_empty() { a.cfg.self_cmd = keep_cmd }
     }
     let msgs = freehand.sessions.transcript(dir)
     // Older sessions stored the final reply only in result.md, not in transcript.json: put it back
@@ -4633,6 +4724,68 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                 }
                 dirty = true
             }
+            if app.sub_target is .Some(sub) {
+                let target = sub.clone()
+                app.sub_target = Option<str>.None
+                let has_tr = freehand.sessions.read_text_opt("${target}/transcript.json") is .Some(_)
+                let has_res = freehand.sessions.read_text_opt("${target}/result.md") is .Some(_)
+                let has_pid = !(freehand.sessions.read_text_opt("${target}/pid") ?? "").trim().is_empty()
+                if target != app.session && (has_tr || has_res || has_pid) {
+                    app.session_stack.push(app.session.clone())
+                    match (try resume_session(mut app, target.clone(), false)) {
+                        .Ok(_) => {
+                            app.viewing_sub = target.clone()
+                            app.sub_refresh_ns = host.now()
+                            let sub_msgs = freehand.sessions.transcript(target)
+                            app.sub_msg_count = sub_msgs.len()
+                            app.sub_was_running = subagent_running(target)
+                            app.scroll_up = 0
+                            app.status = if app.sub_was_running {
+                                "viewing subagent (running) — typing steers it · Esc returns"
+                            } else {
+                                "viewing subagent (finished) — you can prompt it · Esc returns"
+                            }
+                        },
+                        .Err(freehand.agent.Stop { message }) => {
+                            app.session_stack.truncate(app.session_stack.len() - 1)
+                            app.add(Kind.Error, message, "")
+                        },
+                    }
+                    dirty = true
+                }
+            }
+            if app.need_sub_back {
+                app.need_sub_back = false
+                if app.session_stack.len() > 0 {
+                    let parent = app.session_stack[app.session_stack.len() - 1].clone()
+                    app.session_stack.truncate(app.session_stack.len() - 1)
+                    match (try resume_session(mut app, parent.clone(), false)) {
+                        .Ok(_) => {},
+                        .Err(freehand.agent.Stop { message }) => { app.add(Kind.Error, message, "") },
+                    }
+                    app.viewing_sub = if parent.contains("/subagents/") { parent.clone() } else { "" }
+                    app.status = "back to the previous session"
+                    dirty = true
+                }
+            }
+            if app.pending_steer is .Some(steer) {
+                let msg = steer.clone()
+                app.pending_steer = Option<str>.None
+                let steer_path = "${app.viewing_sub}/steer.txt"
+                let cur = freehand.sessions.read_text_opt(steer_path) ?? ""
+                let queued: bool = try {
+                    std.sys.write_text(steer_path, "${cur}${msg.trim()}\n")?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if queued {
+                    app.add(Kind.Info, "steering queued — delivered before the subagent's next model call", "")
+                } else {
+                    app.add(Kind.Error, "could not queue steering (cannot write the subagent's steer file)", "")
+                }
+                dirty = true
+            }
             if app.need_undo {
                 app.need_undo = false
                 let target = app.rewind_target
@@ -4694,7 +4847,10 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                 let target = dir.clone()
                 app.resume_target = Option<str>.None
                 match (try resume_session(mut app, target, true)) {
-                    .Ok(_) => {},
+                    .Ok(_) => {
+                        app.viewing_sub = ""
+                        app.session_stack.truncate(0)
+                    },
                     .Err(freehand.agent.Stop { message }) => {
                         app.add(Kind.Error, message, "")
                         app.status = "could not resume the session"
@@ -4824,6 +4980,8 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                 now2 + 16_000_000
             } else if app.busy {
                 now2 + 33_000_000
+            } else if !app.viewing_sub.is_empty() {
+                now2 + 400_000_000
             } else if !app.status.is_empty() {
                 now2 + 100_000_000
             } else {
@@ -4859,6 +5017,30 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                 let _ = app.on_key(ev, paste, host.now())
                 dirty = true
                 if app.quit { quit = true; break }
+            }
+            // Live subagent view: reload the subagent's transcript as it grows, and notice when
+            // the process finishes so the status line switches from steering to prompting.
+            if !app.viewing_sub.is_empty() && !app.busy && host.now() - app.sub_refresh_ns > 400_000_000 {
+                app.sub_refresh_ns = host.now()
+                let sub_dir = app.viewing_sub.clone()
+                let sub_msgs = freehand.sessions.transcript(sub_dir)
+                let live = subagent_running(sub_dir)
+                if sub_msgs.len() != app.sub_msg_count {
+                    app.sub_msg_count = sub_msgs.len()
+                    match (try resume_session(mut app, sub_dir.clone(), false)) {
+                        .Ok(_) => {},
+                        .Err(freehand.agent.Stop { .. }) => {},
+                    }
+                    app.scroll_up = 0
+                    dirty = true
+                }
+                if live != app.sub_was_running {
+                    app.sub_was_running = live
+                    if !live {
+                        app.status = "subagent finished — you can prompt it here · Esc returns"
+                        dirty = true
+                    }
+                }
             }
         }
         Vec.drain_with<std.tasks.Task<u8, std.tasks.NoError>>(move handles) { move t =>
@@ -4949,6 +5131,58 @@ test "tool output entries show a preview, keep the full output, and expand on cl
         for sg in l.segs { if sg.text.contains("line five") { mut_seen = true } }
     }
     assert mut_seen
+}
+
+
+test "clicking a subagent tool entry targets that subagent session" {
+    let a = App.new("/tmp/parent", freehand.config.Config {}, freehand.config.Config {})
+    a.add(Kind.ToolOut, "↳ started", "Subagent started: /tmp/parent/subagents/sub_7\n[subagent: /tmp/parent/subagents/sub_7]\nUse task_wait with session \"/tmp/parent/subagents/sub_7\"")
+    let mut_clicked = false
+    for row in 0..12u32 {
+        let ev = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: row, mods: 0 }
+        let _ = a.on_key(ev, "", 0)
+        if a.sub_target is .Some(_) { mut_clicked = true; break }
+    }
+    assert mut_clicked
+    let dir = a.sub_target.clone() ?? ""
+    assert dir == "/tmp/parent/subagents/sub_7"
+}
+
+test "clicking a live subagent tool line resolves the nested session dir" {
+    let a = App.new("/tmp/parent", freehand.config.Config {}, freehand.config.Config {})
+    a.add(Kind.Tool, "  ⚙ subagent sub_42", "")
+    let mut_clicked = false
+    for row in 0..12u32 {
+        let ev = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: row, mods: 0 }
+        let _ = a.on_key(ev, "", 0)
+        if a.sub_target is .Some(_) { mut_clicked = true; break }
+    }
+    assert mut_clicked
+    assert (a.sub_target.clone() ?? "") == "/tmp/parent/subagents/sub_42"
+}
+
+test "Enter steers a running subagent and Esc returns to the parent" {
+    let a = App.new("/tmp/parent", freehand.config.Config {}, freehand.config.Config {})
+    a.viewing_sub = "/tmp/parent/subagents/sub_9"
+    a.sub_was_running = true
+    a.input = "focus on the failing test"
+    let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }
+    let _ = a.on_key(enter, "", 0)
+    assert a.pending_steer is .Some(_)
+    assert (a.pending_steer.clone() ?? "") == "focus on the failing test"
+    assert a.input.is_empty()
+    assert a.entries[a.entries.len() - 1].kind is Kind.User
+    let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS }
+    let _ = a.on_key(esc, "", 1_000_000_000)
+    assert a.need_sub_back
+    // a finished subagent accepts normal prompts instead of steering
+    let b = App.new("/tmp/parent", freehand.config.Config {}, freehand.config.Config {})
+    b.viewing_sub = "/tmp/parent/subagents/sub_9"
+    b.sub_was_running = false
+    b.input = "follow up"
+    let act = b.on_key(enter, "", 0)
+    assert act is Act.Turn
+    assert b.pending_steer is .None
 }
 
 test "session formatting helpers" {
@@ -5121,7 +5355,7 @@ test "wrap_text breaks long lines and keeps short ones" {
 
 test "slash menu matches commands, exact match first" {
     let all = slash_matches("/")
-    assert all.len() == 25
+    assert all.len() == 26
     let lo = slash_matches("/lo")
     assert lo == ["/login", "/logout"]
     let mo = slash_matches("/model")

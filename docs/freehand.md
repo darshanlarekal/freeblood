@@ -86,7 +86,15 @@ Under `$FHB_HOME/sessions/<id>/` (default `~/.fhb/sessions/`):
   is saved under `$FHB_HOME/pastes/` and attached (wl-paste on Wayland, xclip/xsel on X11,
   pngpaste on macOS); text is pasted normally.
 - **`task`** — delegate a self-contained task to a subagent: a separate `fhb` session in the same
-  workdir with the same provider/model, returning its final reply.
+  workdir with the same provider/model, started in the background under
+  `<session>/subagents/sub_<id>/` (own transcript, usage and `log/run.log`). The tool returns the
+  session path immediately with a `[subagent: path]` marker; the model then steers it with
+  **`task_send`** (queues a message that is injected as `[steering]` before the subagent's next
+  model call), checks it with **`task_status`** (running/finished plus the latest transcript
+  snippet), waits for its final reply with **`task_wait`** and stops it with **`task_kill`**.
+  In the TUI, clicking a subagent transcript entry switches the view to that subagent's session:
+  the transcript refreshes live, typing queues steering while it runs (a finished subagent can be
+  prompted directly), and Esc or `/back` returns to the parent session.
 
 MCP servers are used through `bash`: the `<mcp>` block lists server names and the
 `fhb mcp list | tools <server> | call <server> <tool> '<json>'` commands, so no MCP tool schema

@@ -149,15 +149,65 @@ pub fn web_fetch_tool() -> ToolDef {
     }
 }
 
-/// The subagent tool: run a separate fhb session on a self-contained task and return its reply.
+/// The subagent tool: start a separate fhb session in the background.
 pub fn task_tool() -> ToolDef {
     let properties: Map<str, Prop> = Map.new()
     properties.insert("prompt", Prop { kind: "string", description: .Some("the task for the subagent; include all needed context") })
     ToolDef {
         function: ToolFn {
             name: "task",
-            description: "Delegate a self-contained task to a subagent: starts a separate fhb session in the same workdir with the same provider/model and returns its final reply. Good for parallel research or isolated subtasks. The subagent does not see this conversation, so put all necessary context in the prompt.",
+            description: "Start a subagent: a separate fhb session in the same workdir with the same provider/model. Runs in the background and returns its session path/id (marker [subagent: path]). Use task_wait to wait for its final reply, task_status to check progress, task_send to inject guidance/context while it runs, and task_kill to stop it. Multiple subagents can run in parallel. The subagent does not see this conversation.",
             parameters: Params { properties: move properties, required: ["prompt"] },
+        },
+    }
+}
+
+pub fn task_wait_tool() -> ToolDef {
+    let properties: Map<str, Prop> = Map.new()
+    properties.insert("session", Prop { kind: "string", description: .Some("the subagent session path or id from task") })
+    properties.insert("timeout_s", Prop { kind: "integer", description: .Some("seconds to wait (default 300)") })
+    ToolDef {
+        function: ToolFn {
+            name: "task_wait",
+            description: "Wait for a subagent started by task to finish and return its final reply (or a timeout message with its session path).",
+            parameters: Params { properties: move properties, required: ["session"] },
+        },
+    }
+}
+
+pub fn task_send_tool() -> ToolDef {
+    let properties: Map<str, Prop> = Map.new()
+    properties.insert("session", Prop { kind: "string", description: .Some("the subagent session path or id from task") })
+    properties.insert("message", Prop { kind: "string", description: .Some("guidance or extra context to inject into the running subagent") })
+    ToolDef {
+        function: ToolFn {
+            name: "task_send",
+            description: "Inject a steering message into a running subagent; it is delivered as a user message before the subagent's next model call.",
+            parameters: Params { properties: move properties, required: ["session", "message"] },
+        },
+    }
+}
+
+pub fn task_status_tool() -> ToolDef {
+    let properties: Map<str, Prop> = Map.new()
+    properties.insert("session", Prop { kind: "string", description: .Some("the subagent session path or id from task") })
+    ToolDef {
+        function: ToolFn {
+            name: "task_status",
+            description: "Check a subagent: running or finished, with its latest transcript snippet or final reply.",
+            parameters: Params { properties: move properties, required: ["session"] },
+        },
+    }
+}
+
+pub fn task_kill_tool() -> ToolDef {
+    let properties: Map<str, Prop> = Map.new()
+    properties.insert("session", Prop { kind: "string", description: .Some("the subagent session path or id from task") })
+    ToolDef {
+        function: ToolFn {
+            name: "task_kill",
+            description: "Stop a running subagent process.",
+            parameters: Params { properties: move properties, required: ["session"] },
         },
     }
 }

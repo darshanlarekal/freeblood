@@ -154,8 +154,15 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   `webp`) is saved under `$FHB_HOME/pastes/` and attached as a chip (Wayland `wl-paste`, X11
   `xclip`/`xsel`, macOS `pngpaste`); clipboard text is pasted as usual. The `screenshot` tool
   captures the screen and attaches it the same way.
-- **Subagents:** the `task` tool runs a separate `fhb` session in the same workdir with the same
-  provider/model and returns its final reply.
+- **Subagents:** the `task` tool starts a separate `fhb` session in the same workdir with the same
+  provider/model and returns its session path immediately (`[subagent: path]`); the model guides it
+  with `task_send` (inject a steering message before its next model call), watches it with
+  `task_status`/`task_wait` and can stop it with `task_kill`. In the TUI, **clicking a subagent
+  entry switches the view to that subagent's session** — its transcript refreshes live while it
+  runs, typing queues steering guidance (instead of starting a competing turn), and once it
+  finishes you can keep prompting it directly; **Esc** (or `/back`) returns to the parent session.
+  Subagent sessions live under `<session>/subagents/sub_<id>/` with their own transcript, usage
+  and `log/run.log`.
 - **Copying & selecting:** `Ctrl+Y` or `/copy` copies the last assistant reply to the clipboard
   (OSC 52 — works over SSH and inside tmux/screen), `/copy all` copies the whole conversation and
   `/copy thinking` the last reasoning block. Terminals normally capture mouse drags while mouse
@@ -200,7 +207,7 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   (opens settings on the plugin rows, or toggles a plugin directly), `/compact` (summarize the
   transcript), `/undo`, `/rewind N`, `/checkpoints`, `/branch`
   (fork the session), `/find [text]`, `/export [md|html|json] [path]`, `/theme [dark|light]`,
-  `/plan <task>` (plan only), `/new`, `/help`, `/quit`.
+  `/plan <task>` (plan only), `/back` (leave a subagent view), `/new`, `/help`, `/quit`.
 - Anything not starting with `/` is sent to the model as the next message of the same session.
 - `fhb "task"` or a piped prompt stays headless; only a terminal with no prompt opens the TUI.
 
@@ -218,7 +225,7 @@ The settings panel toggles, saving to the session and global config immediately:
 | `plugin: mcp` | on / off | the `<mcp>` note listing configured MCP servers |
 | `plugin: web` | on / off | the `web_search` and `web_fetch` tools |
 | `plugin: vision` | on / off | image paste/vision attachments and the `screenshot` tool |
-| `plugin: agents` | on / off | the `task` tool (subagent sessions) |
+| `plugin: agents` | on / off | the `task` subagent tools (`task`, `task_send`, `task_wait`, `task_status`, `task_kill`) |
 | `plugin: meter` | on / off | the per-turn meter note appended to the transcript |
 
 **Reasoning level** is not in settings: `/reasoning [low|medium|high|max]` sets it (no argument

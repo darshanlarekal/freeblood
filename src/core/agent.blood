@@ -302,10 +302,61 @@ fn run_screenshot(cfg: freehand.config.Config, p: freehand.agent.Paths, turn: u6
     freehand.bash.ToolOut { text: "Screenshot saved: ${path}${dim_txt}\n[image #1: ${path}]" }
 }
 
-fn run_task(cfg: freehand.config.Config, p: freehand.agent.Paths, arguments: str, turn: u64, k: u64) -> freehand.bash.ToolOut needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+fn clip_title(text: str, max_chars: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for ch in text.chars() {
+        if n >= max_chars { out.push("…"); break }
+        std.text.push_char(mut out, ch)
+        n += 1
+    }
+    out
+}
+
+/// Writes the session title (first line of the first prompt) once, if not already set.
+fn write_title_if_missing(p: freehand.agent.Paths, prompt: str) needs { std.sys.Fs } {
+    let cur = freehand.sessions.read_text_opt("${p.session}/title.txt") ?? ""
+    if !cur.trim().is_empty() { return }
+    let line = clip_title(prompt.trim(), 80)
+    if line.is_empty() { return }
+    let _ok: bool = try {
+        std.sys.write_text("${p.session}/title.txt", line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn subagent_id(path: str) -> str {
+    let p = path.trim()
+    let slash = p.rfind("/") catch { std.NotFound { .. } => p.len() }
+    if slash < p.len() { p[slash + 1..].clone() } else { p.clone() }
+}
+
+fn resolve_subagent(parent_session: str, given: str) -> str {
+    let g = given.trim()
+    if g.starts_with("/") { g.clone() }
+    else if g.contains("/") { g.clone() }
+    else if g.starts_with("sub_") { "${parent_session}/subagents/${g}" }
+    else { "${parent_session}/subagents/${g}" }
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+fn read_exit_code(dir: str) -> Option<i64> needs { std.sys.Fs } {
+    let raw = freehand.sessions.read_text_opt("${dir}/exit_code") ?? ""
+    if raw.trim().is_empty() { return Option<i64>.None }
+    let code = std.num.parse_u64(raw.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 99 }
+    Option<i64>.Some(code.to_i64())
+}
+
+/// Starts a subagent in the background. Returns (session dir, ToolOut).
+fn task_start(cfg: freehand.config.Config, p: freehand.agent.Paths, arguments: str, turn: u64, k: u64) -> (str, freehand.bash.ToolOut) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let prompt = tool_arg(arguments, "prompt")
     if prompt.is_empty() {
-        return freehand.bash.ToolOut { text: "task: prompt is required", exit_code: 1 }
+        return ("", freehand.bash.ToolOut { text: "task: prompt is required", exit_code: 1 })
     }
     let subdir = "${p.session}/subagents/sub_${std.sys.Clock.now()}"
     let made: bool = try {
@@ -314,7 +365,10 @@ fn run_task(cfg: freehand.config.Config, p: freehand.agent.Paths, arguments: str
     } catch {
         std.sys.IoError { .. } => false,
     }
-    if !made { return freehand.bash.ToolOut { text: "task: cannot create subagent session", exit_code: 1 } }
+    if !made { return ("", freehand.bash.ToolOut { text: "task: cannot create subagent session", exit_code: 1 }) }
+    write_quiet("${subdir}/parent.txt", p.session)
+    write_quiet("${subdir}/title.txt", clip_title("subagent: ${prompt.trim()}", 80))
+    write_quiet("${subdir}/steer.txt", "")
     let plugins = ""
     for pl in cfg.plugins {
         if pl == "agents" { continue }
@@ -323,8 +377,112 @@ fn run_task(cfg: freehand.config.Config, p: freehand.agent.Paths, arguments: str
     }
     if plugins.is_empty() { plugins.push("meter") }
     let self_cmd = if cfg.self_cmd.is_empty() { "fhb" } else { cfg.self_cmd.clone() }
-    let cmd = "${shell_quote(self_cmd)} --provider ${shell_quote(cfg.provider)} --api-base ${shell_quote(cfg.api_base)} --api-style ${shell_quote(cfg.api_style)} --model ${shell_quote(cfg.model)} --workdir ${shell_quote(cfg.workdir)} --plugins ${shell_quote(plugins)} --session ${shell_quote(subdir)} ${shell_quote(prompt)}"
-    freehand.bash.run(cmd, 600, cfg.workdir, cfg.tool_output_max_chars, "${p.outputs}/task_${turn}_${k}.txt")
+    let env_prefix = if !cfg.api_key.is_empty() && !cfg.api_key_env.is_empty() {
+        "${cfg.api_key_env}=${shell_quote(cfg.api_key)} "
+    } else {
+        ""
+    }
+    let sub_cmd = "${env_prefix}${shell_quote(self_cmd)} --provider ${shell_quote(cfg.provider)} --api-base ${shell_quote(cfg.api_base)} --api-style ${shell_quote(cfg.api_style)} --model ${shell_quote(cfg.model)} --workdir ${shell_quote(cfg.workdir)} --plugins ${shell_quote(plugins)} --session ${shell_quote(subdir)} ${shell_quote(prompt)}"
+    let log = "${subdir}/log/run.log"
+    let pid_path = "${subdir}/pid"
+    let exit_path = "${subdir}/exit_code"
+    let script = "( ${sub_cmd} > ${shell_quote(log)} 2>&1; echo $$? > ${shell_quote(exit_path)} ) >/dev/null 2>&1 & echo $$! > ${shell_quote(pid_path)}; echo started"
+    let out = freehand.bash.run(script, 15, cfg.workdir, 2000, "${p.outputs}/task_${turn}_${k}.txt")
+    let id = subagent_id(subdir)
+    let text = if out.exit_code == 0 {
+        "Subagent started: ${subdir}\n[subagent: ${subdir}]\nUse task_wait/task_status/task_send/task_kill with session \"${subdir}\" (id ${id})."
+    } else {
+        "task: could not start subagent: ${out.text}"
+    }
+    let code = if out.exit_code == 0 { 0 } else { 1 }
+    (subdir, freehand.bash.ToolOut { text: text, exit_code: code })
+}
+
+fn task_send(p: freehand.agent.Paths, arguments: str) -> freehand.bash.ToolOut needs { std.sys.Fs } {
+    let given = tool_arg(arguments, "session")
+    let mut_msg = tool_arg(arguments, "message")
+    if mut_msg.is_empty() { mut_msg = tool_arg(arguments, "text") }
+    if given.is_empty() || mut_msg.is_empty() {
+        return freehand.bash.ToolOut { text: "task_send: session and message are required", exit_code: 1 }
+    }
+    let dir = resolve_subagent(p.session, given)
+    if !file_exists("${dir}/steer.txt") && !file_exists("${dir}/transcript.json") {
+        return freehand.bash.ToolOut { text: "task_send: unknown subagent '$given'", exit_code: 1 }
+    }
+    if read_exit_code(dir) is .Some(code) {
+        return freehand.bash.ToolOut { text: "task_send: subagent ${subagent_id(dir)} already finished (exit ${code}); use task_status or prompt its session directly", exit_code: 1 }
+    }
+    let cur = freehand.sessions.read_text_opt("${dir}/steer.txt") ?? ""
+    write_quiet("${dir}/steer.txt", "${cur}${mut_msg.trim()}\n")
+    freehand.bash.ToolOut { text: "Steering queued for subagent ${subagent_id(dir)}: ${mut_msg.trim()}" }
+}
+
+fn task_wait(p: freehand.agent.Paths, arguments: str) -> freehand.bash.ToolOut needs { std.sys.Fs, std.sys.Clock } {
+    let given = tool_arg(arguments, "session")
+    if given.is_empty() { return freehand.bash.ToolOut { text: "task_wait: session is required", exit_code: 1 } }
+    let dir = resolve_subagent(p.session, given)
+    if !file_exists("${dir}") {
+        return freehand.bash.ToolOut { text: "task_wait: unknown subagent '$given'", exit_code: 1 }
+    }
+    let timeout_s = tool_u64(arguments, "timeout_s", 300)
+    let start = std.sys.Clock.now()
+    loop {
+        match read_exit_code(dir) {
+            .Some(code) => {
+                let result = freehand.sessions.read_text_opt("${dir}/result.md") ?? ""
+                if code == 0 {
+                    return freehand.bash.ToolOut { text: "Subagent ${subagent_id(dir)} finished:\n${result}" }
+                } else {
+                    let log = freehand.sessions.read_text_opt("${dir}/log/run.log") ?? ""
+                    return freehand.bash.ToolOut { text: "Subagent ${subagent_id(dir)} failed (exit ${code}):\n${clip_title(log, 2000)}", exit_code: code }
+                }
+            },
+            .None => {},
+        }
+        let elapsed = (std.sys.Clock.now() - start) / 1_000_000_000
+        if elapsed >= timeout_s {
+            return freehand.bash.ToolOut { text: "task_wait: timed out after ${timeout_s}s; subagent ${subagent_id(dir)} is still running at ${dir}" }
+        }
+        std.time.sleep(std.time.Duration { ns: 100_000_000 })
+    }
+}
+
+fn task_status(p: freehand.agent.Paths, arguments: str) -> freehand.bash.ToolOut needs { std.sys.Fs } {
+    let given = tool_arg(arguments, "session")
+    if given.is_empty() { return freehand.bash.ToolOut { text: "task_status: session is required", exit_code: 1 } }
+    let dir = resolve_subagent(p.session, given)
+    if !file_exists("${dir}") {
+        return freehand.bash.ToolOut { text: "task_status: unknown subagent '$given'", exit_code: 1 }
+    }
+    match read_exit_code(dir) {
+        .Some(code) => {
+            let result = freehand.sessions.read_text_opt("${dir}/result.md") ?? ""
+            if code == 0 {
+                return freehand.bash.ToolOut { text: "Subagent ${subagent_id(dir)} finished:\n${result}" }
+            }
+            let log = freehand.sessions.read_text_opt("${dir}/log/run.log") ?? ""
+            return freehand.bash.ToolOut { text: "Subagent ${subagent_id(dir)} failed (exit ${code}):\n${clip_title(log, 1500)}", exit_code: code }
+        },
+        .None => {},
+    }
+    let msgs = freehand.sessions.transcript(dir)
+    let latest = if msgs.len() > 0 { clip_title(msgs[msgs.len() - 1].content.clone() ?? "(tool call)", 400) } else { "(starting)" }
+    let pid = freehand.sessions.read_text_opt("${dir}/pid") ?? ""
+    let pid_txt = if pid.trim().is_empty() { "" } else { " · pid ${pid.trim()}" }
+    freehand.bash.ToolOut { text: "Subagent ${subagent_id(dir)} is running${pid_txt} · ${msgs.len()} messages\nlatest: ${latest}\nsession: ${dir}" }
+}
+
+fn task_kill(p: freehand.agent.Paths, arguments: str) -> freehand.bash.ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let given = tool_arg(arguments, "session")
+    if given.is_empty() { return freehand.bash.ToolOut { text: "task_kill: session is required", exit_code: 1 } }
+    let dir = resolve_subagent(p.session, given)
+    let pid = freehand.sessions.read_text_opt("${dir}/pid") ?? ""
+    if pid.trim().is_empty() {
+        return freehand.bash.ToolOut { text: "task_kill: no pid for subagent ${subagent_id(dir)}", exit_code: 1 }
+    }
+    let cmd = "kill -TERM ${pid.trim()} 2>/dev/null || true"
+    let out = freehand.bash.run(cmd, 10, ".", 2000, "${dir}/kill_log.txt")
+    freehand.bash.ToolOut { text: "Sent TERM to subagent ${subagent_id(dir)} (pid ${pid.trim()})", exit_code: out.exit_code }
 }
 
 fn run_mcp_tool(cfg: freehand.config.Config, p: freehand.agent.Paths, name: str, arguments: str, turn: u64, k: u64) -> freehand.bash.ToolOut needs { std.sys.Process, std.sys.Fs } {
@@ -353,6 +511,7 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
         std.sys.IoError { .. } => fail Stop { message: "cannot create the session directory ${p.session}" },
     }
     let ck_dir = make_checkpoint(session, max_checkpoint(session) + 1)
+    if !user_prompt.is_empty() { write_title_if_missing(p, user_prompt) }
     let pre_turn = run_hooks(cfg, p, "pre_turn", "", user_prompt, 0, "turn")
     if !pre_turn.0 { reporter.notice("pre_turn hook failed: ${pre_turn.1}") }
 
@@ -431,6 +590,20 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
                 reporter.context_edit(before_tokens, after_tokens)
             },
             .None => {},
+        }
+
+        // Steering: a running subagent (or parent) can inject guidance through steer.txt.
+        let steer = freehand.sessions.read_text_opt("${p.session}/steer.txt") ?? ""
+        if !steer.trim().is_empty() {
+            messages.push(freehand.wire.Msg {
+                role: "user",
+                content: .Some("[steering]\n${steer.trim()}"),
+            })
+            write_or_stop("${p.session}/steer.txt", "")?
+            last_written = std.json.encode(messages.clone())
+            write_or_stop(p.transcript, last_written)?
+            saved_len = messages.len()
+            reporter.notice("received steering message")
         }
 
         // Context guard: warn once at 75%, auto-compact at compact_at_pct of the window.
@@ -605,9 +778,35 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
                 reporter.tool_end(summary, out.text)
                 mut_result = out
             } else if name == "task" && freehand.plugins.enabled(cfg, "agents") {
-                reporter.tool_start("⚙ subagent")
-                let out = run_task(cfg, p, arguments, turn, k)
+                let (subdir, out) = task_start(cfg, p, arguments, turn, k)
+                let id = if subdir.is_empty() { "?" } else { subagent_id(subdir) }
+                reporter.tool_start("⚙ subagent ${id}")
+                let summary = if out.exit_code == 0 { "started" } else { "failed" }
+                reporter.tool_end(summary, out.text)
+                mut_result = out
+            } else if name == "task_wait" && freehand.plugins.enabled(cfg, "agents") {
+                let sid = subagent_id(tool_arg(arguments, "session"))
+                reporter.tool_start("⚙ wait ${sid}")
+                let out = task_wait(p, arguments)
                 let summary = if out.exit_code == 0 { "done" } else { "failed" }
+                reporter.tool_end(summary, out.text)
+                mut_result = out
+            } else if name == "task_send" && freehand.plugins.enabled(cfg, "agents") {
+                reporter.tool_start("⚙ steer ${subagent_id(tool_arg(arguments, "session"))}")
+                let out = task_send(p, arguments)
+                let summary = if out.exit_code == 0 { "queued" } else { "failed" }
+                reporter.tool_end(summary, out.text)
+                mut_result = out
+            } else if name == "task_status" && freehand.plugins.enabled(cfg, "agents") {
+                reporter.tool_start("⚙ status ${subagent_id(tool_arg(arguments, "session"))}")
+                let out = task_status(p, arguments)
+                let summary = if out.exit_code == 0 { "ok" } else { "failed" }
+                reporter.tool_end(summary, out.text)
+                mut_result = out
+            } else if name == "task_kill" && freehand.plugins.enabled(cfg, "agents") {
+                reporter.tool_start("⚙ kill ${subagent_id(tool_arg(arguments, "session"))}")
+                let out = task_kill(p, arguments)
+                let summary = if out.exit_code == 0 { "killed" } else { "failed" }
                 reporter.tool_end(summary, out.text)
                 mut_result = out
             } else if name.starts_with("mcp__") && cfg.mcp_native && freehand.plugins.enabled(cfg, "mcp") {

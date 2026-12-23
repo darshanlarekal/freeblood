@@ -75,7 +75,8 @@ pub fn list() -> Vec<Session> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
         if e.kind is .Dir {
             let dir = "$root/${e.name}"
             let msgs = transcript(dir)
-            let title = ""
+            let stored_title = read_text_opt("$dir/title.txt") ?? ""
+            let title: str = if stored_title.trim().is_empty() { "" } else { stored_title.trim().clone() }
             for m in msgs {
                 if m.role == "user" && title.is_empty() {
                     if m.content is .Some(t) {
