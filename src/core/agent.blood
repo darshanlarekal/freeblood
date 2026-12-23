@@ -157,7 +157,13 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
         "${system}\n\n${extra}"
     }
     let tools: Vec<freehand.wire.ToolDef> = freehand.plugins.tools(cfg)
-    let totals = freehand.meter.Totals {}
+    let totals_path = "${p.session}/usage.json"
+    let totals = if exists(totals_path) {
+        let raw = read_or_stop(totals_path)?
+        std.json.decode<freehand.meter.Totals>(raw) catch { std.json.Bad { .. } => freehand.meter.Totals {} }
+    } else {
+        freehand.meter.Totals {}
+    }
     let start = std.sys.Clock.now()
     let last_written = std.json.encode(messages.clone())
     write_or_stop(p.transcript, last_written)?
@@ -194,12 +200,14 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
         ) catch {
             e => fail Stop { message: freehand.provider.explain(e) },
         }
-        totals.turns = turn
+        totals.turns += 1
         totals.calls += 1
         totals.record(reply.usage, cfg.cost_in_per_mtok, cfg.cost_out_per_mtok)
         let last_context = reply.usage.prompt_tokens
         let cost_text: str = if totals.cost_usd > 0.0 { freehand.meter.fmt_cost(totals.cost_usd) } else { "" }
         reporter.meter(last_context, cost_text)
+        reporter.usage(totals, cost_text)
+        write_or_stop(totals_path, std.json.encode(totals))?
 
         // When the reply was streamed into the UI its deltas are already on screen, so the final
         // event must not add the same text/thinking a second time. Headless still echoes it.
@@ -335,6 +343,7 @@ pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_pro
 
         last_written = std.json.encode(messages.clone())
         write_or_stop(p.transcript, last_written)?
+        write_or_stop(totals_path, std.json.encode(totals))?
         saved_len = messages.len()
         continue(turn + 1)
     }

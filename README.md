@@ -123,6 +123,10 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
 - **`/skills` panel:** a scrollable overlay listing each skill with its name, path and wrapped
   description (↑↓ / PgUp PgDn / mouse wheel scroll, Esc closes). The mouse wheel also scrolls the
   transcript and moves the selection in the model picker, resume picker and settings panels.
+- **`/session` panel:** `✦ session` overlay with the session path/provider/model, a context
+  window bar (`used / window`), last-call cache-hit rate, cumulative `input · output · cached ·
+  cache rate · cost` and turns/calls/tool runs, then a colour-coded estimated token breakdown
+  (`chars / 4`) of the next request. ↑↓ / PgUp PgDn / wheel scroll, Esc closes.
 - **`/resume` panel:** lists earlier sessions (newest first, excluding the open one) with id, age,
   model, message count and first prompt; type to filter, ↑↓ / wheel move, Enter resumes — the old
   transcript is loaded back into the screen and the next turn continues that session. `/resume ID`
@@ -143,7 +147,11 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   chooses and saves it for this session and new ones; `/model NAME` switches directly; `/models`
   is accepted as an alias), `/settings` (thinking on/off, reasoning effort, plugin toggles),
   `/skills` (list skills found locally and globally), `/mcp` (list MCP servers),
-  `/resume [id]` (pick an old session to continue), `/session`, `/new`, `/help`, `/quit`.
+  `/resume [id]` (pick an old session to continue), `/session` (scrollable panel: provider/model,
+  context-window usage bar, last-call cache hit, cumulative input/output/cached tokens and cost,
+  plus an estimated breakdown of the next request by system prompt, skills catalogue, MCP note,
+  tool schemas, user messages, assistant replies, tool calls, tool results and harness notes),
+  `/new`, `/help`, `/quit`.
 - Anything not starting with `/` is sent to the model as the next message of the same session.
 - `fhb "task"` or a piped prompt stays headless; only a terminal with no prompt opens the TUI.
 
@@ -325,6 +333,7 @@ are ignored.
   task.md            the first user message
   transcript.json    the OpenAI-chat message array the model can edit (includes the final reply)
   result.md          the final reply
+  usage.json         cumulative token/cache/cost totals (for /session; survives resume)
   log/outputs/       full bash output per tool call (t<turn>_c<call>.txt)
 ~/.fhb/last-session  path of the most recent session (-c reads it)
 ```

@@ -17,6 +17,7 @@ const MODAL_PICKER: u8 = 2
 const MODAL_SETTINGS: u8 = 3
 const MODAL_SKILLS: u8 = 4
 const MODAL_RESUME: u8 = 5
+const MODAL_SESSION: u8 = 6
 const ESC_QUIT_NS: u64 = 2_000_000_000
 const ESC_HINT: str = "press Esc again to quit"
 
@@ -59,6 +60,16 @@ pub struct Entry {
     pub streaming: bool = false,
 }
 
+/// One line in the /session panel.
+struct SessionRow {
+    text: str,
+    color: u32 = 0xF5F5F2,
+    bold: bool = false,
+    italic: bool = false,
+    dim: bool = false,
+    indent: u64 = 0,
+}
+
 /// What a key asks the loop to do beyond repainting.
 @derive(Copy, std.Eq)
 pub enum Act { Stay, Quit, Turn, FetchModels }
@@ -94,6 +105,17 @@ pub struct App {
     resume_index: u64 = 0,
     resume_filter: str = "",
     resume_target: Option<str> = Option.None,
+    need_session: bool = false,
+    session_rows: Vec<SessionRow> = [],
+    session_scroll: u64 = 0,
+    total_prompt: u64 = 0,
+    total_completion: u64 = 0,
+    total_cached: u64 = 0,
+    last_prompt: u64 = 0,
+    last_cached: u64 = 0,
+    total_turns: u64 = 0,
+    total_calls: u64 = 0,
+    total_bash: u64 = 0,
     pending_prompt: Option<str> = Option.None,
     login_pending: bool = false,
     need_save: bool = false,
@@ -182,6 +204,25 @@ pub fn App.on_worker(mut a: App, ev: freehand.events.Event, now_ns: u64) {
         freehand.events.STATUS => { a.add(Kind.Status, ev.text, "") },
         freehand.events.METER => {
             a.context_tokens = std.num.parse_u64(ev.text) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            a.cost_text = ev.extra.clone()
+        },
+        freehand.events.USAGE => {
+            let nums: Vec<u64> = []
+            for part in ev.text.split(" ") {
+                if !part.is_empty() {
+                    nums.push(std.num.parse_u64(part) catch { std.Malformed { .. } | std.Overflow { .. } => 0 })
+                }
+            }
+            if nums.len() >= 8 {
+                a.total_prompt = nums[0]
+                a.total_completion = nums[1]
+                a.total_cached = nums[2]
+                a.last_prompt = nums[3]
+                a.last_cached = nums[4]
+                a.total_turns = nums[5]
+                a.total_calls = nums[6]
+                a.total_bash = nums[7]
+            }
             a.cost_text = ev.extra.clone()
         },
         freehand.events.EDIT => {
@@ -383,8 +424,7 @@ fn slash(mut a: App, line: str) -> Act {
         return Act.Stay
     }
     if cmd == "/session" {
-        let key_state: str = if a.cfg.api_key.is_empty() && a.global.api_key.is_empty() { "none" } else { "stored" }
-        a.add(Kind.Info, "session: ${a.session}\nprovider: ${a.cfg.provider} (${a.cfg.api_style})\napi base: ${a.cfg.api_base}\nmodel: ${a.cfg.model}\nkey: $key_state", "")
+        a.need_session = true
         return Act.Stay
     }
     if cmd == "/login" {
@@ -486,6 +526,7 @@ fn clear_esc_hint(mut a: App) {
 
 /// Inserts pasted text into the active input (newlines flattened to spaces).
 pub fn App.insert_paste(mut a: App, paste: str) {
+    if a.modal == MODAL_SESSION { return }
     let clean = paste.replace("\n", " ").replace("\r", " ")
     if a.modal == MODAL_KEY {
         let (s, c) = insert_at(a.modal_input, a.modal_cursor, clean)
@@ -517,7 +558,13 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
         terminal.Event.Mouse { kind, button, row, .. } => {
             if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
                 let up = kind == terminal.MOUSE_SCROLL_UP
-                if a.modal == MODAL_SKILLS {
+                if a.modal == MODAL_SESSION {
+                    if up {
+                        if a.session_scroll > 3 { a.session_scroll -= 3 } else { a.session_scroll = 0 }
+                    } else {
+                        a.session_scroll += 3
+                    }
+                } else if a.modal == MODAL_SKILLS {
                     // skills_scroll is an offset from the top (unlike the transcript's
                     // from-bottom scroll_up), so wheel down moves deeper into the list.
                     if up {
@@ -614,6 +661,31 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                     let (s, c) = insert_at(a.modal_input, a.modal_cursor, ch)
                     a.modal_input = s
                     a.modal_cursor = c
+                }
+                return Act.Stay
+            }
+
+            // ---- session panel ----
+            if a.modal == MODAL_SESSION {
+                if code == terminal.KEY_ESCAPE {
+                    a.modal = MODAL_NONE
+                    return Act.Stay
+                }
+                if code == terminal.KEY_UP {
+                    if a.session_scroll > 0 { a.session_scroll -= 1 }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_DOWN {
+                    a.session_scroll += 1
+                    return Act.Stay
+                }
+                if code == terminal.KEY_PAGE_UP {
+                    if a.session_scroll > 8 { a.session_scroll -= 8 } else { a.session_scroll = 0 }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_PAGE_DOWN {
+                    a.session_scroll += 8
+                    return Act.Stay
                 }
                 return Act.Stay
             }
@@ -1105,7 +1177,7 @@ fn spinner_glyph(frame: u64) -> str {
 }
 
 fn help_text() -> str {
-    "/login [provider]  save a provider's API key (hidden) and fetch its models\n/logout            remove the stored API key\n/model [name]      pick a model from a list, or switch to NAME\n/reasoning [level] set or cycle reasoning effort: low, medium, high, max (Shift+Tab cycles)\n/session           show the session directory, provider and model\n/settings          thinking on/off, effort and plugin toggles\n/skills            list the skills found locally and globally\n/mcp               list the configured MCP servers\n/resume [id]       resume an earlier session (picks from a list)
+    "/login [provider]  save a provider's API key (hidden) and fetch its models\n/logout            remove the stored API key\n/model [name]      pick a model from a list, or switch to NAME\n/reasoning [level] set or cycle reasoning effort: low, medium, high, max (Shift+Tab cycles)\n/session           session info, context breakdown, cache rate and token totals\n/settings          thinking on/off, effort and plugin toggles\n/skills            list the skills found locally and globally\n/mcp               list the configured MCP servers\n/resume [id]       resume an earlier session (picks from a list)
 /new               start a fresh session (same provider and key)\n/help              this list\n/quit              leave (also /exit, Ctrl-C, or Esc twice)\nanything else is sent to the model as your next message\nkeys: Enter send · Shift+Tab cycles reasoning · Up/PgUp or wheel scroll · Tab completes commands · ? shortcuts · Esc Esc quits"
 }
 
@@ -1850,7 +1922,7 @@ fn command_desc(cmd: str) -> str {
     else if cmd == "/logout" { "remove the stored API key" }
     else if cmd == "/model" { "pick a model from a list" }
     else if cmd == "/reasoning" { "set or cycle reasoning effort: low, medium, high, max (Shift+Tab cycles)" }
-    else if cmd == "/session" { "show the session directory, provider and model" }
+    else if cmd == "/session" { "session info, context breakdown, cache rate and token totals" }
     else if cmd == "/settings" { "thinking, reasoning effort and plugins" }
     else if cmd == "/skills" { "list the skills found in .agent/skills (local and global)" }
     else if cmd == "/mcp" { "list the configured MCP servers" }
@@ -2236,6 +2308,202 @@ fn paint_settings(mut g: terminal.Grid, a: App, conv_top: u64, conv_h: u64, w: u
     }
 }
 
+fn est_tok(text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    (text.len() + 3) / 4
+}
+
+fn fmt_num(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    let len = s.len()
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+fn fmt_pct(part: u64, whole: u64) -> str {
+    if whole == 0 { return "0.0%" }
+    let tenths = (part.to_f64() * 1000.0 / whole.to_f64()).round().to_u64()
+    "${tenths / 10}.${tenths % 10}%"
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+fn pad_left(s: str, width: u64) -> str {
+    let out = ""
+    let n = if s.len() < width { width - s.len() } else { 0 }
+    for _ in 0..n { out.push(" ") }
+    out.push(s)
+    out
+}
+
+fn bar_text(frac: f64, width: u64) -> str {
+    let filled = (std.f64.clamp(frac, 0.0, 1.0) * width.to_f64()).round().to_u64()
+    let out = ""
+    for i in 0..width {
+        if i < filled { out.push("█") } else { out.push("░") }
+    }
+    out
+}
+
+fn between_block(text: str, open: str, close: str) -> str {
+    let a = text.find(open) catch { std.NotFound { .. } => text.len() }
+    if a >= text.len() { return "" }
+    let rest: view str = text[a..]
+    let b = rest.find(close) catch { std.NotFound { .. } => rest.len() }
+    let end = if b < rest.len() { b + close.len() } else { rest.len() }
+    rest[0..end].clone()
+}
+
+fn srow(text: str, color: u32, bold: bool, indent: u64) -> SessionRow {
+    SessionRow { text: text.clone(), color: color, bold: bold, indent: indent }
+}
+
+fn srow_dim(text: str, indent: u64) -> SessionRow {
+    SessionRow { text: text.clone(), color: freehand.fx.DIM, dim: true, indent: indent }
+}
+
+/// Builds the `/session` panel: session metadata, context window usage, last-call and cumulative
+/// cache/token totals, and an estimated breakdown of what the next request carries.
+fn build_session_rows(a: App) -> Vec<SessionRow> needs { std.sys.Fs } {
+    let rows: Vec<SessionRow> = []
+    let accent = freehand.fx.ACCENT
+    let dim = freehand.fx.DIM
+    let text_c = freehand.fx.TEXT
+    let key_state: str = if a.cfg.api_key.is_empty() && a.global.api_key.is_empty() { "none" } else { "stored" }
+    rows.push(srow_dim("path      ${a.session}", 1))
+    rows.push(srow_dim("provider  ${a.cfg.provider} (${a.cfg.api_style})", 1))
+    rows.push(srow_dim("api base  ${a.cfg.api_base}", 1))
+    rows.push(srow_dim("model     ${a.cfg.model}", 1))
+    rows.push(srow_dim("workdir   ${a.cfg.workdir}", 1))
+    rows.push(srow_dim("key       $key_state", 1))
+    rows.push(SessionRow { text: "" })
+
+    // Estimated breakdown of the next request.
+    let sys_txt: str = if freehand.plugins.enabled(a.cfg, "prompt") {
+        freehand.sessions.read_text_opt("${a.session}/prompt.md") ?? ""
+    } else {
+        ""
+    }
+    let extra = a.cfg.context_extra.clone()
+    let skills_txt = between_block(extra, "<skills>", "</skills>")
+    let mcp_txt = between_block(extra, "<mcp>", "</mcp>")
+    let known_extra_len = skills_txt.len() + mcp_txt.len()
+    let other_extra_len = if extra.len() > known_extra_len { extra.len() - known_extra_len } else { 0 }
+    let sys_tok = est_tok(sys_txt)
+    let skills_tok = est_tok(skills_txt)
+    let mcp_tok = est_tok(mcp_txt)
+    let other_ctx_tok = (other_extra_len + 3) / 4
+    let tools_json = std.json.encode(freehand.plugins.tools(a.cfg))
+    let tools_tok = est_tok(tools_json)
+    let msgs = freehand.sessions.transcript(a.session)
+    let user_tok: u64 = 0
+    let assistant_tok: u64 = 0
+    let tool_calls_tok: u64 = 0
+    let tool_results_tok: u64 = 0
+    let notes_tok: u64 = 0
+    for m in msgs {
+        if m.role == "user" {
+            let t = m.content.clone() ?? ""
+            if t.starts_with("[turn") || t.starts_with("[harness]") {
+                notes_tok += est_tok(t) + 2
+            } else {
+                user_tok += est_tok(t) + 2
+            }
+        } else if m.role == "assistant" {
+            if m.content is .Some(t) { assistant_tok += est_tok(t) + 2 }
+            if m.tool_calls is .Some(calls) {
+                for c in calls {
+                    tool_calls_tok += est_tok(c.function.name) + est_tok(c.function.arguments) + 6
+                }
+            }
+        } else if m.role == "tool" {
+            let t = m.content.clone() ?? ""
+            tool_results_tok += est_tok(t) + 2
+        }
+    }
+    let total_est = sys_tok + skills_tok + mcp_tok + other_ctx_tok + tools_tok + user_tok + assistant_tok + tool_calls_tok + tool_results_tok + notes_tok
+
+    // Context window usage.
+    rows.push(srow("context", accent, true, 1))
+    let used = if a.context_tokens > 0 { a.context_tokens } else { total_est }
+    if a.cfg.context_window > 0 {
+        let frac = std.f64.min(1.0, used.to_f64() / a.cfg.context_window.to_f64())
+        let line = "used      ${fmt_num(used)} / ${fmt_num(a.cfg.context_window)} tokens  ${bar_text(frac, 20)}  ${fmt_pct(used, a.cfg.context_window)}"
+        rows.push(srow(line, text_c, false, 3))
+    } else {
+        rows.push(srow("used      ${fmt_num(used)} tokens  (context window unknown; pick a model from /model)", text_c, false, 3))
+    }
+    if a.last_prompt > 0 {
+        let hit = "last call  prompt ${fmt_num(a.last_prompt)} tokens · cached ${fmt_num(a.last_cached)} (${fmt_pct(a.last_cached, a.last_prompt)} cache hit)"
+        rows.push(srow(hit, freehand.fx.CODE, false, 3))
+    } else {
+        rows.push(srow_dim("last call  no model call recorded yet", 3))
+    }
+    let mut_tot = "totals     input ${fmt_num(a.total_prompt)} · output ${fmt_num(a.total_completion)} · cached ${fmt_num(a.total_cached)} · cache rate ${fmt_pct(a.total_cached, a.total_prompt)}"
+    if !a.cost_text.is_empty() { mut_tot.push(" · cost ${a.cost_text}") }
+    rows.push(srow(mut_tot, freehand.fx.OK, false, 3))
+    rows.push(srow_dim("activity   ${a.total_turns} turns · ${a.total_calls} model calls · ${a.total_bash} tool runs", 3))
+    rows.push(SessionRow { text: "" })
+
+    // Breakdown table.
+    rows.push(srow("context breakdown", accent, true, 1))
+    rows.push(srow_dim("estimated tokens for the next request (chars / 4)", 1))
+    let labels = ["system prompt", "skills catalogue", "MCP note", "other context", "tool schemas", "user messages", "assistant replies", "tool calls", "tool results", "harness notes"]
+    let counts = [sys_tok, skills_tok, mcp_tok, other_ctx_tok, tools_tok, user_tok, assistant_tok, tool_calls_tok, tool_results_tok, notes_tok]
+    let colors = [freehand.fx.WARN, freehand.fx.OK, freehand.fx.OK, dim, freehand.fx.CODE, freehand.fx.WHITE, freehand.fx.TEXT, freehand.fx.SHELL, dim, dim]
+    for i in 0..labels.len() {
+        let line = "${pad_right(labels[i], 18)} ${pad_left(fmt_num(counts[i]), 9)} tok  ${pad_left(fmt_pct(counts[i], total_est), 6)}"
+        rows.push(srow(line, colors[i], false, 3))
+    }
+    let total_line = "${pad_right("total", 18)} ${pad_left(fmt_num(total_est), 9)} tok  100.0%"
+    rows.push(srow(total_line, accent, true, 3))
+    if a.context_tokens > 0 {
+        rows.push(srow_dim("provider-reported last prompt: ${fmt_num(a.context_tokens)} tokens", 3))
+    }
+    rows
+}
+
+fn paint_session(mut g: terminal.Grid, a: App, conv_top: u64, conv_h: u64, w: u64) {
+    if conv_h < 4 { return }
+    let base = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
+    for y in conv_top..conv_top + conv_h {
+        terminal.clear_rect(mut g, terminal.rect(0, y, w, 1), base)
+    }
+    let tx = terminal.put_str(mut g, 1, conv_top, " ✦ session", freehand.fx.style(freehand.fx.ACCENT, terminal.ATTR_BOLD))
+    let hint = "context, cache & tokens · ↑↓ scroll · Esc close"
+    let _ = terminal.put_str_clipped(mut g, tx, conv_top, w - tx - 1, "  $hint", freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+    let view_h = if conv_h > 2 { conv_h - 2 } else { 1 }
+    let total = a.session_rows.len()
+    let max_scroll = if total > view_h { total - view_h } else { 0 }
+    let scroll = std.num.min(a.session_scroll, max_scroll)
+    for i in 0..view_h {
+        let k = scroll + i
+        if k >= total { break }
+        let r = a.session_rows[k]
+        let mut_attr = terminal.ATTR_NONE
+        if r.bold { mut_attr = terminal.attr_with(mut_attr, terminal.ATTR_BOLD) }
+        if r.italic { mut_attr = terminal.attr_with(mut_attr, terminal.ATTR_ITALIC) }
+        if r.dim { mut_attr = terminal.attr_with(mut_attr, terminal.ATTR_DIM) }
+        let style = freehand.fx.style(r.color, mut_attr)
+        let x = 1 + r.indent
+        if x < w {
+            let _ = terminal.put_str_clipped(mut g, x, conv_top + 2 + i, w - x - 1, r.text, style)
+        }
+    }
+    if total > view_h {
+        let pos = "${scroll + 1}-${std.num.min(scroll + view_h, total)} of $total"
+        let _ = terminal.put_str_clipped(mut g, w - pos.len() - 2, conv_top, pos.len() + 1, pos, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_DIM))
+    }
+}
+
 fn paint_resume(mut g: terminal.Grid, a: App, conv_top: u64, conv_h: u64, w: u64) {
     if conv_h < 4 { return }
     let base = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
@@ -2416,6 +2684,8 @@ pub fn paint(mut g: terminal.Grid, a: App, now_ns: u64) {
         paint_skills(mut g, a, 0, conv_h, w)
     } else if a.modal == MODAL_RESUME {
         paint_resume(mut g, a, 0, conv_h, w)
+    } else if a.modal == MODAL_SESSION {
+        paint_session(mut g, a, 0, conv_h, w)
     }
 }
 
@@ -2603,6 +2873,20 @@ fn resume_session(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys
     }
     a.cfg = freehand.web.prepare(a.cfg)
     a.cfg.context_extra = freehand.context.build(a.cfg)
+    let usage_raw = freehand.sessions.read_text_opt("$dir/usage.json") ?? ""
+    if !usage_raw.is_empty() {
+        let t = std.json.decode<freehand.meter.Totals>(usage_raw) catch { std.json.Bad { .. } => freehand.meter.Totals {} }
+        a.total_prompt = t.prompt_tokens
+        a.total_completion = t.completion_tokens
+        a.total_cached = t.cached_tokens
+        a.last_prompt = t.last_prompt_tokens
+        a.last_cached = t.last_cached_tokens
+        a.total_turns = t.turns
+        a.total_calls = t.calls
+        a.total_bash = t.bash_calls
+        a.cost_text = if t.cost_usd > 0.0 { freehand.meter.fmt_cost(t.cost_usd) } else { "" }
+        if t.last_prompt_tokens > 0 { a.context_tokens = t.last_prompt_tokens }
+    }
     a.entries.clear()
     for m in msgs {
         if m.role == "user" {
@@ -2647,6 +2931,16 @@ fn new_session(mut a: App) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fail
     a.session = fresh
     a.cfg.session_id = "ses_${std.text.fmt_hex_u64(std.sys.Clock.now(), 16)}"
     a.entries.clear()
+    a.context_tokens = 0
+    a.cost_text = ""
+    a.total_prompt = 0
+    a.total_completion = 0
+    a.total_cached = 0
+    a.last_prompt = 0
+    a.last_cached = 0
+    a.total_turns = 0
+    a.total_calls = 0
+    a.total_bash = 0
     a.add(Kind.Info, "new session ${a.session}", "")
     a.need_save = true
 }
@@ -2713,6 +3007,13 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                 app.skills_items = freehand.skills.load(app.cfg.workdir)
                 app.skills_scroll = 0
                 app.modal = MODAL_SKILLS
+                dirty = true
+            }
+            if app.need_session {
+                app.need_session = false
+                app.session_rows = build_session_rows(app)
+                app.session_scroll = 0
+                app.modal = MODAL_SESSION
                 dirty = true
             }
             if app.need_resume {
@@ -2964,6 +3265,34 @@ test "tool output entries show a preview, keep the full output, and expand on cl
         for sg in l.segs { if sg.text.contains("line five") { mut_seen = true } }
     }
     assert mut_seen
+}
+
+test "session formatting helpers" {
+    assert fmt_num(0) == "0"
+    assert fmt_num(1234) == "1,234"
+    assert fmt_num(1234567) == "1,234,567"
+    assert fmt_pct(50, 200) == "25.0%"
+    assert fmt_pct(1, 3) == "33.3%"
+    assert fmt_pct(0, 0) == "0.0%"
+    assert between_block("a<skills>abc</skills>b", "<skills>", "</skills>") == "<skills>abc</skills>"
+    assert between_block("no blocks", "<mcp>", "</mcp>") == ""
+}
+
+test "usage events update cumulative session totals" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    a.on_worker(freehand.events.Event { kind: freehand.events.USAGE, text: "1000 200 800 100 80 2 3 1", extra: "$0.0100" }, 0)
+    assert a.total_prompt == 1000 && a.total_completion == 200 && a.total_cached == 800
+    assert a.last_prompt == 100 && a.last_cached == 80
+    assert a.total_turns == 2 && a.total_calls == 3 && a.total_bash == 1
+    assert a.cost_text == "$0.0100"
+}
+
+test "/session opens the session panel on the next loop tick" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    a.insert_paste("/session")
+    let _ = a.on_key(terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, "", 0)
+    assert a.need_session
+    assert a.modal == MODAL_NONE
 }
 
 test "kfmt shortens token counts" {

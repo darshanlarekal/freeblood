@@ -10,8 +10,8 @@ pub struct Usage {
     pub cost_usd: Option<f64> = Option.None,
 }
 
-/// The running totals shown to the model after every turn.
-@derive(Copy)
+/// The running totals shown to the model after every turn (persisted as session `usage.json`).
+@derive(std.Json)
 pub struct Totals {
     pub turns: u64 = 0,
     pub calls: u64 = 0,
@@ -20,6 +20,9 @@ pub struct Totals {
     pub completion_tokens: u64 = 0,
     pub cached_tokens: u64 = 0,
     pub cost_usd: f64 = 0.0,
+    /// Last model call's input and cached tokens, for the cache-hit rate.
+    pub last_prompt_tokens: u64 = 0,
+    pub last_cached_tokens: u64 = 0,
 }
 
 /// Adds one call's usage to the totals. A provider-reported cost wins; otherwise the tokens are
@@ -28,6 +31,8 @@ pub fn Totals.record(mut t: Totals, u: Usage, cost_in_per_mtok: f64, cost_out_pe
     t.prompt_tokens += u.prompt_tokens
     t.completion_tokens += u.completion_tokens
     t.cached_tokens += u.cached_tokens
+    t.last_prompt_tokens = u.prompt_tokens
+    t.last_cached_tokens = u.cached_tokens
     if u.cost_usd is .Some(reported) {
         t.cost_usd += reported
     } else if cost_in_per_mtok > 0.0 || cost_out_per_mtok > 0.0 {
@@ -68,6 +73,7 @@ test "record accumulates and prices tokens" {
     t.record(Usage { prompt_tokens: 1_000, completion_tokens: 500 }, 2.0, 10.0)
     assert t.prompt_tokens == 1_000
     assert t.completion_tokens == 500
+    assert t.last_prompt_tokens == 1_000 && t.last_cached_tokens == 0
     assert fmt_cost(t.cost_usd) == "$0.0070"
 }
 

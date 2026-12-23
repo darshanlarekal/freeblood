@@ -15,6 +15,9 @@ pub const THINKING: u8 = 7
 pub const THINK_DELTA: u8 = 8
 /// A streamed reply text delta: append to the live assistant message.
 pub const TEXT_DELTA: u8 = 9
+/// Cumulative token usage for /session: prompt, completion, cached, last prompt, last cached,
+/// turns, calls, bash calls (space-separated numbers in `text`; cost text in `extra`).
+pub const USAGE: u8 = 14
 
 /// One progress event. `text` is the main payload; `extra` carries the tool output for TOOL_END.
 @derive(std.Show)
@@ -94,6 +97,14 @@ pub fn Reporter.tool_end(r: Reporter, summary: str, output: str) {
 /// The meter after a model call: context tokens and cost for the footer.
 pub fn Reporter.meter(r: Reporter, tokens: u64, cost_text: str) {
     if r.sink is .Some(_) { r.emit(METER, "$tokens", cost_text) }
+}
+
+/// Cumulative usage totals after a model call (for `/session`).
+pub fn Reporter.usage(r: Reporter, totals: freehand.meter.Totals, cost_text: str) {
+    if r.sink is .Some(_) {
+        let nums = "${totals.prompt_tokens} ${totals.completion_tokens} ${totals.cached_tokens} ${totals.last_prompt_tokens} ${totals.last_cached_tokens} ${totals.turns} ${totals.calls} ${totals.bash_calls}"
+        r.emit(USAGE, nums, cost_text)
+    }
 }
 
 /// The transcript was edited: old and new token estimates, for the context-bar slam.
