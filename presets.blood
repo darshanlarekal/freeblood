@@ -1,0 +1,200 @@
+namespace freehand.presets
+
+/// One named service preset: which protocol it speaks, where, and which env var holds its key.
+pub struct Preset {
+    pub name: str,
+    /// "chat" (OpenAI-compatible Chat Completions) or "anthropic" (Messages API).
+    pub api_style: str,
+    pub api_base: str,
+    pub api_key_env: str,
+    /// How the key is sent on anthropic-style APIs: "bearer" or "x-api-key".
+    pub key_header: str = "bearer",
+    /// OpenCode Console/Go asks clients for a non-generic User-Agent and a stable session header.
+    pub opencode: bool = false,
+    /// Where `GET .../models` lives when it is not under `api_base`.
+    pub models_base: str = "",
+}
+
+/// The presets this build knows. `--provider` takes one of these names.
+pub fn lookup(name: str) -> Option<Preset> {
+    match name {
+        "openai-chat" | "openai" => .Some(Preset {
+            name: "openai",
+            api_style: "chat",
+            api_base: "https://api.openai.com/v1",
+            api_key_env: "OPENAI_API_KEY",
+        }),
+        // OpenCode Console: Go subscription and pay-as-you-go. Every paid/Go text model is served
+        // through every API family, so Chat Completions covers GPT, Claude and the open models.
+        "opencode-go" => .Some(Preset {
+            name: "opencode-go",
+            api_style: "chat",
+            api_base: "https://opencode.ai/inference/go/openai/v1",
+            api_key_env: "OPENCODE_API_KEY",
+            opencode: true,
+            models_base: "https://opencode.ai/inference/go/v1",
+        }),
+        "opencode" => .Some(Preset {
+            name: "opencode",
+            api_style: "chat",
+            api_base: "https://opencode.ai/inference/openai/v1",
+            api_key_env: "OPENCODE_API_KEY",
+            opencode: true,
+            models_base: "https://opencode.ai/inference/v1",
+        }),
+        "opencode-go-anthropic" => .Some(Preset {
+            name: "opencode-go-anthropic",
+            api_style: "anthropic",
+            api_base: "https://opencode.ai/inference/go/anthropic/v1",
+            api_key_env: "OPENCODE_API_KEY",
+            opencode: true,
+            models_base: "https://opencode.ai/inference/go/v1",
+        }),
+        "opencode-anthropic" => .Some(Preset {
+            name: "opencode-anthropic",
+            api_style: "anthropic",
+            api_base: "https://opencode.ai/inference/anthropic/v1",
+            api_key_env: "OPENCODE_API_KEY",
+            opencode: true,
+            models_base: "https://opencode.ai/inference/v1",
+        }),
+        "anthropic" => .Some(Preset {
+            name: "anthropic",
+            api_style: "anthropic",
+            api_base: "https://api.anthropic.com/v1",
+            api_key_env: "ANTHROPIC_API_KEY",
+            key_header: "x-api-key",
+        }),
+        "openrouter" => .Some(Preset {
+            name: "openrouter",
+            api_style: "chat",
+            api_base: "https://openrouter.ai/api/v1",
+            api_key_env: "OPENROUTER_API_KEY",
+        }),
+        "deepseek" => .Some(Preset {
+            name: "deepseek",
+            api_style: "chat",
+            api_base: "https://api.deepseek.com/v1",
+            api_key_env: "DEEPSEEK_API_KEY",
+        }),
+        "xai" => .Some(Preset {
+            name: "xai",
+            api_style: "chat",
+            api_base: "https://api.x.ai/v1",
+            api_key_env: "XAI_API_KEY",
+        }),
+        "groq" => .Some(Preset {
+            name: "groq",
+            api_style: "chat",
+            api_base: "https://api.groq.com/openai/v1",
+            api_key_env: "GROQ_API_KEY",
+        }),
+        "together" => .Some(Preset {
+            name: "together",
+            api_style: "chat",
+            api_base: "https://api.together.xyz/v1",
+            api_key_env: "TOGETHER_API_KEY",
+        }),
+        "mistral" => .Some(Preset {
+            name: "mistral",
+            api_style: "chat",
+            api_base: "https://api.mistral.ai/v1",
+            api_key_env: "MISTRAL_API_KEY",
+        }),
+        "gemini" => .Some(Preset {
+            name: "gemini",
+            api_style: "chat",
+            api_base: "https://generativelanguage.googleapis.com/v1beta/openai",
+            api_key_env: "GEMINI_API_KEY",
+        }),
+        "ollama" => .Some(Preset {
+            name: "ollama",
+            api_style: "chat",
+            api_base: "http://127.0.0.1:11434/v1",
+            api_key_env: "",
+        }),
+        "lmstudio" => .Some(Preset {
+            name: "lmstudio",
+            api_style: "chat",
+            api_base: "http://127.0.0.1:1234/v1",
+            api_key_env: "",
+        }),
+        "vllm" => .Some(Preset {
+            name: "vllm",
+            api_style: "chat",
+            api_base: "http://127.0.0.1:8000/v1",
+            api_key_env: "",
+        }),
+        _ => .None,
+    }
+}
+
+pub fn names() -> str {
+    "openai, opencode-go, opencode, opencode-go-anthropic, opencode-anthropic, anthropic, openrouter, deepseek, xai, groq, together, mistral, gemini, ollama, lmstudio, vllm"
+}
+
+/// How the API key travels for this config: an explicit `auth` wins, else the preset's choice.
+pub fn key_header(provider: str, auth: str) -> str {
+    if auth != "auto" { return auth.clone() }
+    match lookup(provider) {
+        .Some(p) => p.key_header.clone(),
+        .None => "bearer",
+    }
+}
+
+/// Headers every request carries for this config: client User-Agent, the OpenCode session header
+/// on Console/Go presets, and `anthropic-version` on anthropic-style APIs.
+pub fn default_headers(cfg: freehand.config.Config) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("User-Agent: fhb/0.1.0")
+    let opencode = false
+    let anthropic = cfg.api_style == "anthropic"
+    match lookup(cfg.provider) {
+        .Some(p) => {
+            if p.opencode { opencode = true }
+            if p.api_style == "anthropic" { anthropic = true }
+        },
+        .None => {},
+    }
+    if opencode {
+        out.push("x-opencode-session: ${cfg.session_id}")
+    }
+    if anthropic {
+        out.push("anthropic-version: 2023-06-01")
+    }
+    out
+}
+
+test "opencode-go preset points at Console Go with its session header" {
+    let p = lookup("opencode-go") ?? Preset { name: "", api_style: "", api_base: "", api_key_env: "" }
+    assert p.api_style == "chat"
+    assert p.api_base == "https://opencode.ai/inference/go/openai/v1"
+    assert p.api_key_env == "OPENCODE_API_KEY"
+    assert p.opencode
+    assert p.models_base == "https://opencode.ai/inference/go/v1"
+    let cfg = freehand.config.Config {
+        provider: "opencode-go",
+        api_style: "chat",
+        api_base: "https://opencode.ai/inference/go/openai/v1",
+        api_key_env: "OPENCODE_API_KEY",
+        session_id: "ses_abc123",
+        ..freehand.config.Config {}
+    }
+    let headers = default_headers(cfg)
+    assert headers.contains("User-Agent: fhb/0.1.0")
+    assert headers.contains("x-opencode-session: ses_abc123")
+}
+
+test "anthropic preset uses x-api-key and sends anthropic-version" {
+    assert key_header("anthropic", "auto") == "x-api-key"
+    assert key_header("opencode-go-anthropic", "auto") == "bearer"
+    assert key_header("anthropic", "bearer") == "bearer"
+    let cfg = freehand.config.Config { provider: "anthropic", api_style: "anthropic", ..freehand.config.Config {} }
+    let headers = default_headers(cfg)
+    assert headers.contains("anthropic-version: 2023-06-01")
+    assert !headers.contains("x-opencode-session: ")
+}
+
+test "unknown provider has no preset" {
+    assert lookup("nope") is .None
+}

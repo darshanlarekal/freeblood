@@ -1,0 +1,82 @@
+namespace freehand.plugins
+
+// Freeblood's plugins. Each is a small feature the harness composes: the system prompt, the bash
+// tool, the edit tool, and the meter note appended after each turn. Disable any in /settings or
+// in config.json (or --plugins / --no-thinking).
+
+pub const ALL: [str; 7] = ["prompt", "bash", "edit", "skills", "mcp", "web", "meter"]
+
+pub fn desc(name: str) -> str {
+    if name == "prompt" { "the ~200-word FreeHand system prompt" }
+    else if name == "bash" { "the bash tool (run commands in the workdir)" }
+    else if name == "edit" { "the edit tool (exact string replacement in files)" }
+    else if name == "skills" { "the skills catalogue from .agent/skills (local and global)" }
+    else if name == "mcp" { "the MCP servers note (fhb mcp tools/call)" }
+    else if name == "web" { "the web_search and web_fetch tools (free web search + direct fetch)" }
+    else if name == "meter" { "the per-turn meter note in the transcript" }
+    else { "" }
+}
+
+pub fn enabled(cfg: freehand.config.Config, name: str) -> bool {
+    for p in cfg.plugins { if p == name { return true } }
+    false
+}
+
+/// Adds or removes a plugin, keeping the canonical order.
+pub fn set(mut cfg: freehand.config.Config, name: str, on: bool) {
+    let out: Vec<str> = []
+    for p in ALL {
+        if p == name {
+            if on { out.push(p.clone()) }
+        } else if enabled(cfg, p) {
+            out.push(p.clone())
+        }
+    }
+    cfg.plugins = move out
+}
+
+pub fn tools(cfg: freehand.config.Config) -> Vec<freehand.wire.ToolDef> {
+    let out: Vec<freehand.wire.ToolDef> = []
+    if enabled(cfg, "bash") { out.push(freehand.wire.bash_tool()) }
+    if enabled(cfg, "edit") { out.push(freehand.wire.edit_tool()) }
+    if enabled(cfg, "web") {
+        out.push(freehand.wire.web_search_tool())
+        out.push(freehand.wire.web_fetch_tool())
+    }
+    out
+}
+
+/// Parses a comma-separated plugin list ("prompt,bash") into the canonical enabled set.
+pub fn from_csv(text: str) -> Vec<str> {
+    let wanted: Vec<str> = []
+    for part in text.split(",") {
+        let t = part.trim()
+        if !t.is_empty() { wanted.push(t.clone()) }
+    }
+    let out: Vec<str> = []
+    for p in ALL {
+        for w in wanted {
+            if w == p { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+test "plugins enable, disable and keep canonical order" {
+    let cfg = freehand.config.Config {}
+    assert enabled(cfg, "prompt") && enabled(cfg, "bash") && enabled(cfg, "edit") && enabled(cfg, "meter")
+    assert enabled(cfg, "skills") && enabled(cfg, "mcp") && enabled(cfg, "web")
+    set(mut cfg, "edit", false)
+    assert !enabled(cfg, "edit") && enabled(cfg, "bash")
+    assert cfg.plugins == ["prompt", "bash", "skills", "mcp", "web", "meter"]
+    set(mut cfg, "edit", true)
+    assert cfg.plugins == ["prompt", "bash", "edit", "skills", "mcp", "web", "meter"]
+    assert tools(cfg).len() == 4
+    set(mut cfg, "bash", false)
+    set(mut cfg, "edit", false)
+    assert tools(cfg).len() == 2
+    set(mut cfg, "web", false)
+    assert tools(cfg).len() == 0
+    assert from_csv("meter, bash") == ["bash", "meter"]
+    assert from_csv("") == []
+}

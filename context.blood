@@ -1,0 +1,34 @@
+namespace freehand.context
+
+/// Builds the extra context blocks for the system message: the skills catalogue and the MCP note,
+/// each gated by its plugin. Empty when neither applies.
+pub fn build(cfg: freehand.config.Config) -> str needs { std.sys.Fs, std.sys.Env } {
+    let parts: Vec<str> = []
+    if freehand.plugins.enabled(cfg, "skills") {
+        let found = freehand.skills.load(cfg.workdir)
+        let b = freehand.skills.block(found)
+        if !b.is_empty() { parts.push(b) }
+    }
+    if freehand.plugins.enabled(cfg, "mcp") {
+        let b = freehand.mcp.note(cfg)
+        if !b.is_empty() { parts.push(b) }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// `/skills` and `fhb skills`: where the skills came from and what they are.
+pub fn skills_text(cfg: freehand.config.Config) -> str needs { std.sys.Fs, std.sys.Env } {
+    let found = freehand.skills.load(cfg.workdir)
+    if found.len() == 0 {
+        return "no skills found. Put a skill in <workdir>/.agent/skills/<name>/SKILL.md (project) or ~/.agent/skills/<name>/SKILL.md (global)."
+    }
+    let out = ""
+    let n: u64 = 0
+    for s in found {
+        if n > 0 { out.push("\n") }
+        let flag: str = if s.model_invocation { "" } else { " (not offered to the model)" }
+        out.push("- ${s.name}: ${s.description}${flag}\n  ${s.path}")
+        n += 1
+    }
+    out
+}

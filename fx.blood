@@ -1,0 +1,234 @@
+namespace freehand.fx
+
+// FreeHand's terminal look, ported from style.py and meter.py: the dark palette, the logo's sunset
+// spectrum, the shimmer band, and the context-bar "slam" keyframes.
+
+// ---- palette: FreeHand's dark roles, shifted to Freeblood's blood accent -------------------------- //
+pub const ACCENT: u32 = 0xF43F5E
+pub const TEXT: u32 = 0xF5F5F2
+pub const DIM: u32 = 0x9C9CA1
+pub const RULE: u32 = 0x55555C
+pub const OK: u32 = 0x5CC98B
+pub const ERR: u32 = 0xFF6B6B
+pub const WARN: u32 = 0xF2B84B
+pub const CODE: u32 = 0x8FB6FF
+pub const SHELL: u32 = 0xFF4D8D
+pub const STR: u32 = 0x9AD9AE
+pub const NUM: u32 = 0xEDC27A
+pub const BAND: u32 = 0x26262B
+pub const WHITE: u32 = 0xFFFFFF
+
+/// The blood-drop mark's stops, bright at the tip to deep crimson at the base.
+pub const SPECTRUM: [u32; 8] = [0xFF8A6B, 0xFF5A5E, 0xF43F5E, 0xE11D48, 0xBE123C, 0x9F1239, 0x881337, 0x6B0F2B]
+
+// ---- timing (meter.py) --------------------------------------------------------------------------- //
+pub const BREATH_S: f64 = 2.6
+pub const SWEEP_S: f64 = 3.0
+pub const FPS: f64 = 30.0
+pub const ARM: f64 = 16.0
+pub const GO: f64 = 30.0
+pub const HIT: f64 = 44.0
+pub const END: f64 = 90.0
+pub const TRAVEL: f64 = 10.0
+pub const WAIT: f64 = 60.0
+pub const HOLD: f64 = 45.0
+pub const TOTAL: f64 = 2.0 * TRAVEL + WAIT + END + HOLD
+pub const STAGE_ROWS: u64 = 4
+
+// ---- colours ------------------------------------------------------------------------------------- //
+
+pub fn col(hex: u32) -> terminal.Color { terminal.hex_color(hex) }
+
+pub fn style(hex: u32, attr: terminal.Attr) -> terminal.Style {
+    terminal.Style { fg: col(hex), bg: terminal.Color.Default, attr: attr }
+}
+
+pub fn style_bg(fg: u32, bg: u32, attr: terminal.Attr) -> terminal.Style {
+    terminal.Style { fg: col(fg), bg: col(bg), attr: attr }
+}
+
+/// RGB interpolation between two 0xRRGGBB colours (meter.blend).
+pub fn blend(a: u32, b: u32, t: f64) -> u32 {
+    let tt = std.f64.clamp(t, 0.0, 1.0)
+    let r1 = ((a >> 16) & 0xFF).to_f64()
+    let g1 = ((a >> 8) & 0xFF).to_f64()
+    let b1 = (a & 0xFF).to_f64()
+    let r2 = ((b >> 16) & 0xFF).to_f64()
+    let g2 = ((b >> 8) & 0xFF).to_f64()
+    let b2 = (b & 0xFF).to_f64()
+    let r = (r1 + (r2 - r1) * tt).round().to_u64().to_u32()
+    let g = (g1 + (g2 - g1) * tt).round().to_u64().to_u32()
+    let bl = (b1 + (b2 - b1) * tt).round().to_u64().to_u32()
+    (r << 16) | (g << 8) | bl
+}
+
+/// The colour at t (0..1) along the logo's spectrum (meter.ramp).
+pub fn ramp_at(t: f64) -> u32 {
+    let tt = std.f64.clamp(t, 0.0, 1.0) * 7.0
+    let i = tt.floor().to_u64()
+    let idx = std.num.min(i, 6u64)
+    blend(SPECTRUM[idx], SPECTRUM[idx + 1], tt - idx.to_f64())
+}
+
+/// Grey lit toward a colour (the breathing dot); a plain RGB blend of meter.tint.
+pub fn tint(grey: u32, colour: u32, t: f64) -> u32 {
+    blend(grey, colour, t)
+}
+
+fn fabs(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+/// Colours for n letters with a band of light sweeping slowly along them (meter.shimmer):
+/// grey letters lit toward white on a dark terminal, about nine letters a second.
+pub fn shimmer(n: u64, secs: f64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if n == 0 { return out }
+    let period = std.f64.max(SWEEP_S, (n.to_f64() + 8.0) / 9.0)
+    let centre = (secs % period) / period * (n.to_f64() + 8.0) - 4.0
+    for i in 0..n {
+        let lit = std.f64.max(0.0, 1.0 - fabs(i.to_f64() - centre) / 5.0).pow(1.2)
+        out.push(blend(DIM, WHITE, 0.9 * lit))
+    }
+    out
+}
+
+pub fn ease(u: f64) -> f64 {
+    let x = std.f64.clamp(u, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// How many cells the footer's context bar gets at this width (meter.bar_width, "line" kind).
+pub fn bar_width(cols: u64) -> u64 {
+    if cols < 72 { 0 }
+    else if cols < 90 { 12 }
+    else if cols < 100 { 16 }
+    else if cols < 140 { 24 }
+    else { 32 }
+}
+
+// ---- the slam (meter.py) ------------------------------------------------------------------------- //
+
+@derive(Copy)
+pub struct Spark {
+    pub vx: f64,
+    pub vy: f64,
+    pub life: f64,
+    pub delay: f64,
+}
+
+/// One context edit: from the share of the window in use before it to the share after.
+pub struct Slam {
+    pub a: f64,
+    pub b: f64,
+    pub note: str,
+    pub by_model: bool,
+    pub t0_ns: u64,
+    pub sparks: Vec<Spark>,
+    pub top_speed: f64,
+}
+
+@overflow(wrap)
+fn next_rand(seed: u64) -> (u64, f64) {
+    let s = (seed * 1103515245u64 + 12345u64) & 0x7FFFFFFFu64
+    (s, s.to_f64() / 2147483647.0)
+}
+
+/// A deterministic pseudo-random number in [0,1) for frame `f` (the stage shake).
+@overflow(wrap)
+pub fn rand_at(f: u64) -> (u64, f64) {
+    next_rand((f * 2654435761u64 + 97u64) & 0x7FFFFFFFu64)
+}
+
+pub fn Slam.new(a_pct: f64, b_pct: f64, note: str, by_model: bool, t0_ns: u64) -> Slam {
+    let a = std.f64.clamp(a_pct, 0.0, 100.0)
+    let b = std.f64.clamp(b_pct, 0.0, 100.0)
+    let sparks: Vec<Spark> = []
+    let seed: u64 = 44
+    for i in 0..24 {
+        let (s1, r1) = next_rand(seed)
+        let (s2, r2) = next_rand(s1)
+        let (s3, r3) = next_rand(s2)
+        let (s4, r4) = next_rand(s3)
+        seed = s4
+        let ang = r1 * std.f64.TAU
+        let v = 0.5 + r2 * 1.2
+        sparks.push(Spark {
+            vx: ang.cos() * v * 1.3,
+            vy: ang.sin() * v * 0.22,
+            life: 14.0 + r3 * 16.0,
+            delay: r4 * 3.0,
+        })
+    }
+    let slam = Slam { a: a, b: b, note: note.clone(), by_model: by_model, t0_ns: t0_ns, sparks: move sparks, top_speed: 1.0 }
+    let top: f64 = 1.0
+    for f in 30..=44 {
+        let d = fabs(slam.edge(f.to_f64()) - slam.edge((f - 1).to_f64()))
+        if d > top { top = d }
+    }
+    slam.top_speed = top
+    slam
+}
+
+/// Where the bar ends at slam frame f (travel excluded), in percent.
+pub fn Slam.edge(s: Slam, f: f64) -> f64 {
+    if f < ARM { return s.a }
+    let pull = std.f64.min(2.5, (100.0 - s.a) / 2.0)
+    if f < GO {
+        let u = (f - ARM) / (GO - ARM)
+        return s.a + pull * (1.0 - (1.0 - u).pow(3.0))
+    }
+    if f < HIT {
+        let u = (f - GO) / (HIT - GO)
+        return s.a + pull + (s.b - s.a - pull) * u.pow(4.0)
+    }
+    let t = f - HIT
+    std.f64.max(0.0, s.b + 2.6 * (-t / 5.0).exp() * (t * 0.8).sin())
+}
+
+/// Frames since the bar started moving up: travel, wait, slam, hold and travel back.
+pub fn Slam.clock(s: Slam, now_ns: u64) -> f64 {
+    if now_ns <= s.t0_ns { return 0.0 }
+    (now_ns - s.t0_ns).to_f64() / 1_000_000_000.0 * FPS
+}
+
+pub fn Slam.done(s: Slam, now_ns: u64) -> bool {
+    s.clock(now_ns) >= TOTAL
+}
+
+test "blend and spectrum ramp" {
+    assert blend(0x000000, 0xFFFFFF, 0.0) == 0x000000
+    assert blend(0x000000, 0xFFFFFF, 1.0) == 0xFFFFFF
+    assert blend(0x000000, 0xFFFFFF, 0.5) == 0x808080
+    assert ramp_at(0.0) == 0xFF8A6B
+    assert ramp_at(1.0) == 0x6B0F2B
+}
+
+test "shimmer lights a moving band" {
+    let cols = shimmer(20, 0.0)
+    assert cols.len() == 20
+    let mut_bright: u32 = 0
+    for c in cols { if c != DIM { mut_bright += 1 } }
+    assert mut_bright > 0
+    let later = shimmer(20, 1.5)
+    assert later[0] != cols[0]
+}
+
+test "slam edge pulls back, slams to the new level and wobbles" {
+    let s = Slam.new(60.0, 20.0, "", true, 0)
+    assert s.edge(0.0) == 60.0
+    assert s.edge(15.0) == 60.0
+    assert s.edge(30.0) > 60.0
+    assert s.edge(44.0) == 20.0
+    assert s.edge(60.0) > 19.0 && s.edge(60.0) < 21.0
+    assert s.sparks.len() == 24
+    assert s.top_speed > 1.0
+    assert !s.done(0)
+    assert s.done(10_000_000_000)
+}
+
+test "bar_width follows the terminal width" {
+    assert bar_width(60) == 0
+    assert bar_width(80) == 12
+    assert bar_width(95) == 16
+    assert bar_width(120) == 24
+    assert bar_width(200) == 32
+}

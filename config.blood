@@ -1,0 +1,274 @@
+namespace freehand.config
+
+/// Runtime settings, one JSON object. Keys match FreeHand's `config.json` where this port supports
+/// them; unknown keys in an existing file are ignored, and missing keys take these defaults.
+@derive(std.Json)
+pub struct Config {
+    pub model: str = ""
+    /// Named service preset (`--provider`): openai-chat, opencode-go, anthropic, openrouter, ...
+    pub provider: str = "openai-chat"
+    /// "chat" (OpenAI-compatible Chat Completions) or "anthropic" (Messages API).
+    pub api_style: str = "chat"
+    pub api_base: str = "https://api.openai.com/v1"
+    pub api_key_env: str = "OPENAI_API_KEY"
+    /// How the key travels: "auto" (preset default), "bearer" or "x-api-key".
+    pub auth: str = "auto"
+    /// The API key itself, set by `fhb login` (kept only in the global config, never a session's).
+    @std.Json(omit_empty: true)
+    pub api_key: str = ""
+    /// Extra request headers as "Name: Value" lines, added after the preset's own.
+    pub headers: Vec<str> = []
+    /// Stable per-conversation id, sent as `x-opencode-session` to OpenCode Console/Go.
+    pub session_id: str = ""
+    /// Where `GET .../models` lives when it differs from `api_base` (set from the preset).
+    pub models_base: str = ""
+    /// Output token cap for anthropic-style APIs, which require `max_tokens`.
+    pub max_tokens: u64 = 8192
+    pub workdir: str = "."
+    pub bash_timeout_s: u64 = 120
+    pub tool_output_max_chars: u64 = 40000
+    pub max_turns: u64 = 1000
+    pub status_line: bool = true
+    /// Show the model's thinking blocks in the TUI transcript.
+    pub show_thinking: bool = true
+    /// Reasoning effort sent with every request: low, medium, high or max.
+    pub reasoning_effort: str = "high"
+    /// Enabled plugins: prompt, bash, edit, skills, mcp, web, meter.
+    pub plugins: Vec<str> = ["prompt", "bash", "edit", "skills", "mcp", "web", "meter"]
+    /// MCP servers (stdio command or HTTP url), from "mcp_servers" in config.json.
+    @std.Json(omit_empty: true)
+    pub mcp_servers: Vec<freehand.mcp.Server> = []
+    /// How the model reaches this binary for `fhb mcp ...` commands (set at startup).
+    @std.Json(omit_empty: true)
+    pub self_cmd: str = "fhb"
+    /// Extra context blocks (skills, MCP note) built at startup for the system message.
+    @std.Json(omit_empty: true)
+    pub context_extra: str = ""
+    /// The model's context window in tokens (filled from the model list when known); 0 = no bar.
+    pub context_window: u64 = 0
+    /// USD per million tokens, for the meter when the provider reports no cost itself.
+    pub cost_in_per_mtok: f64 = 0.0
+    pub cost_out_per_mtok: f64 = 0.0
+    /// Web search provider: "auto" (default chain) or tavily, exa, brave, serper, searxng,
+    /// parallel, exa-mcp, tavily-keyless, wikipedia, duckduckgo.
+    pub web_provider: str = "auto"
+    /// Self-hosted SearXNG base URL with JSON format enabled (e.g. "http://localhost:8888").
+    pub searx_url: str = ""
+    /// Maximum web_search results (1..10).
+    pub web_max_results: u64 = 5
+    /// Maximum characters returned by web_fetch.
+    pub web_fetch_max_chars: u64 = 20000
+    /// Runtime-only web search API keys, filled from the environment by freehand.web.prepare.
+    @std.Json(omit_empty: true)
+    pub tavily_api_key: str = ""
+    @std.Json(omit_empty: true)
+    pub exa_api_key: str = ""
+    @std.Json(omit_empty: true)
+    pub brave_api_key: str = ""
+    @std.Json(omit_empty: true)
+    pub serper_api_key: str = ""
+}
+
+/// Reads `path` if it exists, filling every absent key from the defaults.
+pub fn load(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let d = Config {}
+    if !exists(path) { return d }
+    let raw = std.sys.Fs.read_text(path)?
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let headers: Vec<str> = []
+    match std.json.Cursor.opt_field(c, "headers")? {
+        .Some(list) => {
+            let it = list
+            loop {
+                let step = std.json.Cursor.next_elem(mut it)?
+                let .Some(elem) = step else { break }
+                headers.push(std.json.Cursor.as_str(elem)?)
+            }
+        },
+        .None => {},
+    }
+    let plugins: Vec<str> = []
+    match std.json.Cursor.opt_field(c, "plugins")? {
+        .Some(list) => {
+            let it = list
+            loop {
+                let step = std.json.Cursor.next_elem(mut it)?
+                let .Some(elem) = step else { break }
+                plugins.push(std.json.Cursor.as_str(elem)?)
+            }
+        },
+        .None => { for pl in d.plugins { plugins.push(pl.clone()) } },
+    }
+    // Old configs wrote the 4-plugin default before skills/mcp existed, or the 6-plugin default
+    // before web existed: adopt the new default.
+    let migrated_plugins: Vec<str> = []
+    let old_default = plugins.len() == 4 && plugins[0] == "prompt" && plugins[1] == "bash" && plugins[2] == "edit" && plugins[3] == "meter"
+    let old_default6 = plugins.len() == 6 && plugins[0] == "prompt" && plugins[1] == "bash" && plugins[2] == "edit" && plugins[3] == "skills" && plugins[4] == "mcp" && plugins[5] == "meter"
+    if old_default || old_default6 {
+        for pl in d.plugins { migrated_plugins.push(pl.clone()) }
+    } else {
+        for pl in move plugins { migrated_plugins.push(pl) }
+    }
+    let servers: Vec<freehand.mcp.Server> = []
+    match std.json.Cursor.opt_field(c, "mcp_servers")? {
+        .Some(obj) => {
+            let it = obj
+            loop {
+                let step = std.json.Cursor.next_field(mut it)?
+                let .Some(f) = step else { break }
+                let name = std.bytes.to_str(f.key_raw) ?? ""
+                let v = f.value
+                if name.is_empty() { continue }
+                let command = std.json.Cursor.opt_str(v, "command")? ?? ""
+                let url = std.json.Cursor.opt_str(v, "url")? ?? ""
+                let cwd = std.json.Cursor.opt_str(v, "cwd")? ?? ""
+                let args = string_list(v, "args")?
+                let env = kv_list(v, "env")?
+                let headers = kv_list(v, "headers")?
+                if command.is_empty() && url.is_empty() { continue }
+                servers.push(freehand.mcp.Server {
+                    name: name,
+                    command: command,
+                    args: move args,
+                    env: move env,
+                    url: url,
+                    headers: move headers,
+                    cwd: cwd,
+                })
+            }
+        },
+        .None => {},
+    }
+    Config {
+        model: std.json.Cursor.opt_str(c, "model")? ?? d.model,
+        provider: std.json.Cursor.opt_str(c, "provider")? ?? d.provider,
+        api_style: std.json.Cursor.opt_str(c, "api_style")? ?? d.api_style,
+        api_base: std.json.Cursor.opt_str(c, "api_base")? ?? d.api_base,
+        api_key_env: std.json.Cursor.opt_str(c, "api_key_env")? ?? d.api_key_env,
+        auth: std.json.Cursor.opt_str(c, "auth")? ?? d.auth,
+        api_key: std.json.Cursor.opt_str(c, "api_key")? ?? d.api_key,
+        headers: move headers,
+        session_id: std.json.Cursor.opt_str(c, "session_id")? ?? d.session_id,
+        models_base: std.json.Cursor.opt_str(c, "models_base")? ?? d.models_base,
+        max_tokens: std.json.Cursor.u64_or(c, "max_tokens", d.max_tokens)?,
+        workdir: std.json.Cursor.opt_str(c, "workdir")? ?? d.workdir,
+        bash_timeout_s: std.json.Cursor.u64_or(c, "bash_timeout_s", d.bash_timeout_s)?,
+        tool_output_max_chars: std.json.Cursor.u64_or(c, "tool_output_max_chars", d.tool_output_max_chars)?,
+        max_turns: std.json.Cursor.u64_or(c, "max_turns", d.max_turns)?,
+        status_line: std.json.Cursor.bool_or(c, "status_line", d.status_line)?,
+        show_thinking: std.json.Cursor.bool_or(c, "show_thinking", d.show_thinking)?,
+        reasoning_effort: std.json.Cursor.opt_str(c, "reasoning_effort")? ?? d.reasoning_effort,
+        plugins: move migrated_plugins,
+        mcp_servers: move servers,
+        self_cmd: std.json.Cursor.opt_str(c, "self_cmd")? ?? d.self_cmd,
+        context_extra: std.json.Cursor.opt_str(c, "context_extra")? ?? d.context_extra,
+        context_window: std.json.Cursor.u64_or(c, "context_window", d.context_window)?,
+        cost_in_per_mtok: std.json.Cursor.f64_or(c, "cost_in_per_mtok", d.cost_in_per_mtok)?,
+        cost_out_per_mtok: std.json.Cursor.f64_or(c, "cost_out_per_mtok", d.cost_out_per_mtok)?,
+        web_provider: std.json.Cursor.opt_str(c, "web_provider")? ?? d.web_provider,
+        searx_url: std.json.Cursor.opt_str(c, "searx_url")? ?? d.searx_url,
+        web_max_results: std.json.Cursor.u64_or(c, "web_max_results", d.web_max_results)?,
+        web_fetch_max_chars: std.json.Cursor.u64_or(c, "web_fetch_max_chars", d.web_fetch_max_chars)?,
+        tavily_api_key: std.json.Cursor.opt_str(c, "tavily_api_key")? ?? d.tavily_api_key,
+        exa_api_key: std.json.Cursor.opt_str(c, "exa_api_key")? ?? d.exa_api_key,
+        brave_api_key: std.json.Cursor.opt_str(c, "brave_api_key")? ?? d.brave_api_key,
+        serper_api_key: std.json.Cursor.opt_str(c, "serper_api_key")? ?? d.serper_api_key,
+    }
+}
+
+/// A copy of `cfg` without the API key, for saving a session's config: the key stays in the
+/// global config (`fhb login`), not beside the transcript the model can read and edit.
+pub fn without_secret(cfg: Config) -> Config {
+    let out = cfg.clone()
+    out.api_key = ""
+    out.tavily_api_key = ""
+    out.exa_api_key = ""
+    out.brave_api_key = ""
+    out.serper_api_key = ""
+    out
+}
+
+/// A JSON array of strings, or empty when absent.
+fn string_list(obj: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    match std.json.Cursor.opt_field(obj, key)? {
+        .Some(arr) => {
+            let it = arr
+            loop {
+                let step = std.json.Cursor.next_elem(mut it)?
+                let .Some(e) = step else { break }
+                out.push(std.json.Cursor.as_str(e)?)
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+/// An object {"K": "V", ...} as "K=V" lines, or a ready array of such lines.
+fn kv_list(obj: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    match std.json.Cursor.opt_field(obj, key)? {
+        .Some(val) => {
+            match std.json.Cursor.kind(val)? {
+                .Object => {
+                    let it = val
+                    loop {
+                        let step = std.json.Cursor.next_field(mut it)?
+                        let .Some(f) = step else { break }
+                        let k = std.bytes.to_str(f.key_raw) ?? ""
+                        let v = std.json.Cursor.as_str(f.value)?
+                        out.push("${k}=${v}")
+                    }
+                },
+                _ => {
+                    let it = val
+                    loop {
+                        let step = std.json.Cursor.next_elem(mut it)?
+                        let .Some(e) = step else { break }
+                        out.push(std.json.Cursor.as_str(e)?)
+                    }
+                },
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+/// Writes the whole config so the session directory documents what the run used.
+pub fn save(path: str, cfg: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, std.json.encode(cfg))?
+}
+
+/// `Fs.exists`, with a missing-or-unreadable path simply treated as absent.
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+test "without_secret drops the model key and web keys" {
+    let c = Config { api_key: "oc_sk_secret", tavily_api_key: "tvly_secret", exa_api_key: "exa_secret", model: "kimi-k3", ..Config {} }
+    let redacted = without_secret(c)
+    assert redacted.api_key == ""
+    assert redacted.tavily_api_key == "" && redacted.exa_api_key == ""
+    assert redacted.model == "kimi-k3"
+    assert !std.json.encode(redacted).contains("oc_sk_secret")
+    assert !std.json.encode(redacted).contains("tvly_secret")
+    assert std.json.encode(Config { api_key: "oc_sk_secret", ..Config {} }).contains("oc_sk_secret")
+}
+
+test "defaults are usable without a file" {
+    let c = Config {}
+    assert c.provider == "openai-chat"
+    assert c.api_style == "chat"
+    assert c.api_base == "https://api.openai.com/v1"
+    assert c.api_key_env == "OPENAI_API_KEY"
+    assert c.auth == "auto"
+    assert c.api_key == ""
+    assert c.headers.len() == 0
+    assert c.max_tokens == 8192
+    assert c.bash_timeout_s == 120
+    assert c.max_turns == 1000
+    assert c.status_line
+}

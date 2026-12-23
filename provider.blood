@@ -1,0 +1,970 @@
+namespace freehand.provider
+
+/// Why one model call could not be answered.
+pub enum Error {
+    Http { status: u16, body: str },
+    Bad { detail: str },
+}
+
+/// `e` as one line for the person.
+pub fn explain(e: Error) -> str {
+    match e {
+        .Http { status, body } => "HTTP $status from the model service: $body",
+        .Bad { detail } => detail.clone(),
+    }
+}
+
+/// One model turn: its text (when it replied without a tool) and the tool calls it made.
+pub struct Reply {
+    pub content: Option<str>,
+    pub calls: Vec<freehand.wire.ToolCall>,
+    pub usage: freehand.meter.Usage,
+    pub thinking: Option<str> = Option.None,
+    /// True when the reply came over a stream and its deltas were already delivered.
+    pub streamed: bool = false,
+}
+
+/// One tool call assembled from stream deltas.
+priv struct CallAcc {
+    id: str = "",
+    name: str = "",
+    arguments: str = "",
+}
+
+/// Accumulated state while a streamed reply arrives.
+priv struct StreamAcc {
+    text: std.bytes.Bytes,
+    think: std.bytes.Bytes,
+    calls: Vec<CallAcc>,
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    cached_tokens: u64 = 0,
+    cost: Option<f64> = Option<f64>.None,
+}
+
+fn new_stream_acc() -> StreamAcc {
+    StreamAcc {
+        text: std.bytes.Bytes.new(),
+        think: std.bytes.Bytes.new(),
+        calls: [],
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cached_tokens: 0,
+        cost: Option<f64>.None,
+    }
+}
+
+/// Trims a UTF-8 lossy view of `body` to a short snippet for error messages.
+fn snippet(body: [u8]) -> str {
+    let text = std.bytes.to_str(body) ?? ""
+    let limit = text.floor_char_boundary(300)
+    let head: view str = text[0..limit]
+    let suffix = if text.len() > limit { "…" } else { "" }
+    "$head$suffix"
+}
+
+/// `s` as a quoted, escaped JSON string.
+fn quote(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+    std.bytes.Bytes.to_str(b) ?? "\"\""
+}
+
+/// The request timeout for one model call: generous headers and total budgets for slow models.
+fn model_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 15_000,
+        headers_ms: 600_000,
+        total_ms: 600_000,
+        idle_ms: 600_000,
+    }
+}
+
+// ---- headers and auth ---------------------------------------------------------------------------- //
+
+/// Adds the preset's headers, the config's extra headers, and the API key to `req`.
+fn apply_headers(move req: http.ClientRequest, cfg: freehand.config.Config, key: Option<str>) -> http.ClientRequest fails { Error } {
+    let all = freehand.presets.default_headers(cfg)
+    for h in cfg.headers { all.push(h.clone()) }
+    let out = req
+    for h in all {
+        let idx = h.find(":") catch {
+            std.NotFound { .. } => fail Error.Bad { detail: "header must look like 'Name: Value', got: $h" },
+        }
+        let name: view str = h[0..idx]
+        let value: view str = h[idx + 1..]
+        out = out.with_header(name.trim(), value.trim()) catch {
+            _ => fail Error.Bad { detail: "invalid header: $h" },
+        }
+    }
+    if key is .Some(token) {
+        if freehand.presets.key_header(cfg.provider, cfg.auth) == "x-api-key" {
+            out = out.with_header("x-api-key", token) catch {
+                _ => fail Error.Bad { detail: "the API key cannot be sent as a header" },
+            }
+        } else {
+            out = out.with_bearer(token) catch {
+                _ => fail Error.Bad { detail: "the API key cannot be sent as a header" },
+            }
+        }
+    }
+    out
+}
+
+// ---- OpenAI-compatible Chat Completions ---------------------------------------------------------- //
+
+/// Parses a Chat Completions response body. Written against the `std.json` cursor so unknown
+/// fields from any OpenAI-compatible server are ignored.
+pub fn parse_reply(body: [u8]) -> Reply fails { Error } {
+    try {
+        let c = std.json.Cursor.new(body)
+        let choice = std.json.Cursor.index(std.json.Cursor.field(c, "choices")?, 0)?
+        let message = std.json.Cursor.field(choice, "message")?
+        let content = std.json.Cursor.opt_str(message, "content")?
+        let mut_thinking: Option<str> = std.json.Cursor.opt_str(message, "reasoning_content")?
+        if mut_thinking is .None {
+            mut_thinking = std.json.Cursor.opt_str(message, "reasoning")?
+        }
+        let calls: Vec<freehand.wire.ToolCall> = []
+        match std.json.Cursor.opt_field(message, "tool_calls")? {
+            .Some(list) => {
+                let it = list
+                loop {
+                    let step = std.json.Cursor.next_elem(mut it)?
+                    let .Some(elem) = step else { break }
+                    let id = std.json.Cursor.opt_str(elem, "id")? ?? ""
+                    let fnc = std.json.Cursor.field(elem, "function")?
+                    let name = std.json.Cursor.opt_str(fnc, "name")? ?? "bash"
+                    let arguments = std.json.Cursor.opt_str(fnc, "arguments")? ?? "{}"
+                    calls.push(freehand.wire.ToolCall {
+                        id: id,
+                        function: freehand.wire.FnCall { name: name, arguments: arguments },
+                    })
+                }
+            },
+            .None => {},
+        }
+        let prompt_tokens: u64 = 0
+        let completion_tokens: u64 = 0
+        let cached_tokens: u64 = 0
+        let cost: Option<f64> = Option<f64>.None
+        match std.json.Cursor.opt_field(c, "usage")? {
+            .Some(u) => {
+                prompt_tokens = std.json.Cursor.u64_or(u, "prompt_tokens", 0)?
+                completion_tokens = std.json.Cursor.u64_or(u, "completion_tokens", 0)?
+                match std.json.Cursor.opt_field(u, "prompt_tokens_details")? {
+                    .Some(d) => { cached_tokens = std.json.Cursor.u64_or(d, "cached_tokens", 0)? },
+                    .None => {},
+                }
+                cost = std.json.Cursor.opt_f64(u, "cost")?
+            },
+            .None => {},
+        }
+        Reply {
+            content: content,
+            calls: move calls,
+            usage: freehand.meter.Usage { prompt_tokens, completion_tokens, cached_tokens, cost_usd: cost },
+            thinking: mut_thinking,
+        }
+    } catch {
+        std.json.Bad { .. } => fail Error.Bad { detail: "malformed response JSON from the model service" },
+    }
+}
+
+fn call_chat(cfg: freehand.config.Config, key: Option<str>, system: str, messages: Vec<freehand.wire.Msg>, tools: Vec<freehand.wire.ToolDef>) -> Reply
+    needs { http.Client } fails { Error }
+{
+    let all: Vec<freehand.wire.Msg> = []
+    if !system.is_empty() {
+        all.push(freehand.wire.Msg { role: "system", content: .Some(system.clone()) })
+    }
+    for m in messages { all.push(m.clone()) }
+    let choice: Option<str> = if tools.len() > 0 { Option<str>.Some("auto") } else { Option<str>.None }
+    let effort: Option<str> = if cfg.reasoning_effort.is_empty() {
+        Option<str>.None
+    } else {
+        Option<str>.Some(cfg.reasoning_effort.clone())
+    }
+    let request = freehand.wire.ChatRequest {
+        model: cfg.model.clone(),
+        messages: move all,
+        tools: tools.clone(),
+        tool_choice: choice,
+        reasoning_effort: effort,
+    }
+    let url = freehand.wire.join_url(cfg.api_base, "/chat/completions")
+    let plain = http.ClientRequest.post(url).with_json(request).with_timeout(model_timeout())
+    let authorized = apply_headers(move plain, cfg, key)?
+    let resp = http.Client.execute(authorized) catch {
+        http.ClientError.Response { status, body, .. } => fail Error.Bad { detail: "HTTP $status from the model service: ${snippet(body.view_of())}" },
+        http.ClientError.Request { kind, .. } => fail Error.Bad { detail: "could not reach the model service: $kind" },
+    }
+    if resp.status != 200 {
+        fail Error.Http { status: resp.status, body: snippet(resp.body.view_of()) }
+    }
+    parse_reply(resp.body.view_of())?
+}
+
+// ---- Anthropic Messages -------------------------------------------------------------------------- //
+
+/// `{"command":...,"timeout_s":N}` rebuilt from a tool call's arguments string; `{}` when empty.
+fn bash_input(arguments: str) -> str {
+    let bytes = std.bytes.of_str(arguments)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let command = std.json.Cursor.opt_str(c, "command") catch { std.json.Bad { .. } => Option<str>.None } ?? ""
+    if command.is_empty() { return "{}" }
+    let timeout = std.json.Cursor.u64_or(c, "timeout_s", 0) catch { std.json.Bad { .. } => 0 }
+    if timeout > 0 {
+        "{\"command\":${quote(command)},\"timeout_s\":$timeout}"
+    } else {
+        "{\"command\":${quote(command)}}"
+    }
+}
+
+/// One internal message as (Anthropic role, content blocks).
+fn message_blocks(m: freehand.wire.Msg) -> (str, Vec<str>) {
+    if m.role == "tool" {
+        let id = m.tool_call_id.clone() ?? ""
+        let text = m.content.clone() ?? ""
+        ("user", ["{\"type\":\"tool_result\",\"tool_use_id\":${quote(id)},\"content\":${quote(text)}}"])
+    } else if m.role == "assistant" {
+        let blocks: Vec<str> = []
+        if m.content is .Some(text) && !text.is_empty() {
+            blocks.push("{\"type\":\"text\",\"text\":${quote(text)}}")
+        }
+        if m.tool_calls is .Some(calls) {
+            for c in calls {
+                blocks.push("{\"type\":\"tool_use\",\"id\":${quote(c.id)},\"name\":${quote(c.function.name)},\"input\":${bash_input(c.function.arguments)}}")
+            }
+        }
+        ("assistant", move blocks)
+    } else {
+        let text = m.content.clone() ?? ""
+        ("user", ["{\"type\":\"text\",\"text\":${quote(text)}}"])
+    }
+}
+
+/// Appends one `{"role":..,"content":[...]}` message; returns `false` (the next message is not first).
+fn flush_message(mut b: std.bytes.Bytes, first: bool, role: str, blocks: Vec<str>) -> bool {
+    if !first { b.push_str(",") }
+    b.push_str("{\"role\":")
+    b.push_str(quote(role))
+    b.push_str(",\"content\":[")
+    for i in 0..blocks.len() {
+        if i > 0 { b.push_str(",") }
+        b.push_str(blocks[i])
+    }
+    b.push_str("]}")
+    false
+}
+
+/// Builds an Anthropic Messages request body from the internal OpenAI-chat transcript:
+/// system prompt at top level, tool calls as `tool_use` blocks, tool results as `tool_result`
+/// blocks, and adjacent same-role messages merged (tool results + the meter note share a user turn).
+pub fn build_anthropic_body(cfg: freehand.config.Config, system: str, messages: Vec<freehand.wire.Msg>, tools: Vec<freehand.wire.ToolDef>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    b.push_str(quote(cfg.model))
+    b.push_str(",\"max_tokens\":")
+    b.push_u64(cfg.max_tokens)
+    if !system.is_empty() {
+        b.push_str(",\"system\":")
+        b.push_str(quote(system))
+    }
+    b.push_str(",\"messages\":[")
+    let first = true
+    let cur_role = ""
+    let cur_blocks: Vec<str> = []
+    for m in messages {
+        let (role, blocks) = message_blocks(m)
+        if blocks.len() == 0 { continue }
+        if cur_blocks.len() > 0 && role != cur_role {
+            first = flush_message(mut b, first, cur_role, cur_blocks)
+            cur_blocks.clear()
+        }
+        cur_role = role
+        for blk in move blocks { cur_blocks.push(blk) }
+    }
+    if cur_blocks.len() > 0 {
+        first = flush_message(mut b, first, cur_role, cur_blocks)
+    }
+    b.push_str("]")
+    if tools.len() == 0 {
+        b.push_str("}")
+        return std.bytes.Bytes.to_str(b) ?? "{}"
+    }
+    b.push_str(",\"tools\":[")
+    let ti: u64 = 0
+    for t in tools {
+        if ti > 0 { b.push_str(",") }
+        ti += 1
+        b.push_str("{\"name\":")
+        b.push_str(quote(t.function.name))
+        b.push_str(",\"description\":")
+        b.push_str(quote(t.function.description))
+        b.push_str(",\"input_schema\":{\"type\":\"object\",\"properties\":{")
+        let keys = t.function.parameters.properties.keys_view()
+        let pi: u64 = 0
+        for k in keys {
+            if pi > 0 { b.push_str(",") }
+            pi += 1
+            b.push_str(quote(k))
+            b.push_str(":")
+            match t.function.parameters.properties.get_view(k) {
+                .Some(p) => {
+                    b.push_str("{\"type\":")
+                    b.push_str(quote(p.kind))
+                    if p.description is .Some(d) {
+                        b.push_str(",\"description\":")
+                        b.push_str(quote(d))
+                    }
+                    b.push_str("}")
+                },
+                .None => { b.push_str("{}") },
+            }
+        }
+        b.push_str("},\"required\":[")
+        let req = t.function.parameters.required.view_of()
+        for ri in 0..req.len() {
+            if ri > 0 { b.push_str(",") }
+            b.push_str(quote(req[ri]))
+        }
+        b.push_str("]}}")
+    }
+    b.push_str("]}")
+    std.bytes.Bytes.to_str(b) ?? "{}"
+}
+
+/// Parses an Anthropic Messages response body.
+pub fn parse_anthropic_reply(body: [u8]) -> Reply fails { Error } {
+    try {
+        let c = std.json.Cursor.new(body)
+        let blocks = std.json.Cursor.field(c, "content")?
+        let text_buf = std.bytes.Bytes.new()
+        let think_buf = std.bytes.Bytes.new()
+        let calls: Vec<freehand.wire.ToolCall> = []
+        let it = blocks
+        loop {
+            let step = std.json.Cursor.next_elem(mut it)?
+            let .Some(block) = step else { break }
+            let kind = std.json.Cursor.opt_str(block, "type")? ?? ""
+            if kind == "text" {
+                if std.json.Cursor.opt_str(block, "text")? is .Some(t) { text_buf.push_str(t) }
+            } else if kind == "thinking" {
+                if std.json.Cursor.opt_str(block, "thinking")? is .Some(t) { think_buf.push_str(t) }
+            } else if kind == "tool_use" {
+                let id = std.json.Cursor.opt_str(block, "id")? ?? ""
+                let name = std.json.Cursor.opt_str(block, "name")? ?? "bash"
+                let arguments = "{}"
+                match std.json.Cursor.opt_field(block, "input")? {
+                    .Some(input) => {
+                        let command = std.json.Cursor.opt_str(input, "command")? ?? ""
+                        let timeout = std.json.Cursor.u64_or(input, "timeout_s", 0)?
+                        if !command.is_empty() {
+                            arguments = if timeout > 0 {
+                                "{\"command\":${quote(command)},\"timeout_s\":$timeout}"
+                            } else {
+                                "{\"command\":${quote(command)}}"
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                calls.push(freehand.wire.ToolCall {
+                    id: id,
+                    function: freehand.wire.FnCall { name: name, arguments: arguments },
+                })
+            }
+        }
+        let text = std.bytes.Bytes.to_str(text_buf) ?? ""
+        let content: Option<str> = if text.is_empty() { Option<str>.None } else { Option<str>.Some(text) }
+        let thought = std.bytes.Bytes.to_str(think_buf) ?? ""
+        let thinking: Option<str> = if thought.is_empty() { Option<str>.None } else { Option<str>.Some(thought) }
+        let prompt_tokens: u64 = 0
+        let completion_tokens: u64 = 0
+        let cached_tokens: u64 = 0
+        let cost: Option<f64> = Option<f64>.None
+        match std.json.Cursor.opt_field(c, "usage")? {
+            .Some(u) => {
+                prompt_tokens = std.json.Cursor.u64_or(u, "input_tokens", 0)?
+                completion_tokens = std.json.Cursor.u64_or(u, "output_tokens", 0)?
+                cached_tokens = std.json.Cursor.u64_or(u, "cache_read_input_tokens", 0)?
+                cost = std.json.Cursor.opt_f64(u, "cost")?
+            },
+            .None => {},
+        }
+        Reply {
+            content: content,
+            calls: move calls,
+            usage: freehand.meter.Usage { prompt_tokens, completion_tokens, cached_tokens, cost_usd: cost },
+            thinking: thinking,
+        }
+    } catch {
+        std.json.Bad { .. } => fail Error.Bad { detail: "malformed Anthropic response JSON" },
+    }
+}
+
+fn call_anthropic(cfg: freehand.config.Config, key: Option<str>, system: str, messages: Vec<freehand.wire.Msg>, tools: Vec<freehand.wire.ToolDef>) -> Reply
+    needs { http.Client } fails { Error }
+{
+    let body = build_anthropic_body(cfg, system, messages, tools)
+    let url = freehand.wire.join_url(cfg.api_base, "/messages")
+    let plain = http.ClientRequest.post(url).with_json_body(body).with_timeout(model_timeout())
+    let authorized = apply_headers(move plain, cfg, key)?
+    let resp = http.Client.execute(authorized) catch {
+        http.ClientError.Response { status, body, .. } => fail Error.Bad { detail: "HTTP $status from the model service: ${snippet(body.view_of())}" },
+        http.ClientError.Request { kind, .. } => fail Error.Bad { detail: "could not reach the model service: $kind" },
+    }
+    if resp.status != 200 {
+        fail Error.Http { status: resp.status, body: snippet(resp.body.view_of()) }
+    }
+    parse_anthropic_reply(resp.body.view_of())?
+}
+
+/// Sends one model turn through the protocol `cfg.api_style` names.
+pub fn call(cfg: freehand.config.Config, key: Option<str>, system: str, messages: Vec<freehand.wire.Msg>, tools: Vec<freehand.wire.ToolDef>) -> Reply
+    needs { http.Client } fails { Error }
+{
+    if cfg.api_style == "anthropic" {
+        call_anthropic(cfg, key, system, messages, tools)?
+    } else {
+        call_chat(cfg, key, system, messages, tools)?
+    }
+}
+
+// ---- streaming ----------------------------------------------------------------------------------- //
+
+/// Makes sure `acc.calls[idx]` exists.
+fn ensure_call_slot(mut acc: StreamAcc, idx: u64) {
+    if idx >= acc.calls.len() {
+        acc.calls.reserve(idx + 1 - acc.calls.len())
+        while acc.calls.len() <= idx { acc.calls.push(CallAcc {}) }
+    }
+}
+
+/// The transport policy for the streaming client: cleartext and loopback only when the API base is
+/// plain http:// (local test servers, Ollama, LM Studio, vLLM).
+fn stream_config(cfg: freehand.config.Config) -> http.StreamConfig {
+    let local = cfg.api_base.starts_with("http://")
+    http.StreamConfig { allow_http: local, allow_private_ips: local }
+}
+
+/// Adds `"stream":true` to an Anthropic Messages request body.
+fn with_stream_flag(body: str) -> str {
+    let needle = ",\"messages\":["
+    let at = body.find(needle) catch { std.NotFound { .. } => body.len() }
+    if at >= body.len() { return body.clone() }
+    let head: view str = body[0..at]
+    let tail: view str = body[at..]
+    "${head},\"stream\":true${tail}"
+}
+
+/// Applies one OpenAI-compatible chat SSE chunk to `acc`; returns the (text, thinking) deltas.
+fn apply_chat_chunk(mut acc: StreamAcc, data: str) -> (str, str) {
+    let out_text = ""
+    let out_think = ""
+    let bytes = std.bytes.of_str(data)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let ok: bool = try {
+        match std.json.Cursor.opt_field(c, "usage")? {
+            .Some(u) => {
+                if std.json.Cursor.opt_u64(u, "prompt_tokens")? is .Some(v) { acc.prompt_tokens = v }
+                if std.json.Cursor.opt_u64(u, "completion_tokens")? is .Some(v) { acc.completion_tokens = v }
+                match std.json.Cursor.opt_field(u, "prompt_tokens_details")? {
+                    .Some(d) => {
+                        if std.json.Cursor.opt_u64(d, "cached_tokens")? is .Some(v) { acc.cached_tokens = v }
+                    },
+                    .None => {},
+                }
+                if std.json.Cursor.opt_f64(u, "cost")? is .Some(v) { acc.cost = Option<f64>.Some(v) }
+            },
+            .None => {},
+        }
+        match std.json.Cursor.opt_field(c, "choices")? {
+            .Some(list) => {
+                let it = list
+                match std.json.Cursor.next_elem(mut it)? {
+                    .Some(choice) => {
+                        match std.json.Cursor.opt_field(choice, "delta")? {
+                            .Some(delta) => {
+                                if std.json.Cursor.opt_str(delta, "content")? is .Some(t) && !t.is_empty() {
+                                    out_text.push(t)
+                                    acc.text.push_str(t)
+                                }
+                                let mut_th: Option<str> = std.json.Cursor.opt_str(delta, "reasoning_content")?
+                                if mut_th is .None { mut_th = std.json.Cursor.opt_str(delta, "reasoning")? }
+                                if mut_th is .None { mut_th = std.json.Cursor.opt_str(delta, "thinking")? }
+                                if mut_th is .Some(t) && !t.is_empty() {
+                                    out_think.push(t)
+                                    acc.think.push_str(t)
+                                }
+                                match std.json.Cursor.opt_field(delta, "tool_calls")? {
+                                    .Some(tcs) => {
+                                        let tit = tcs
+                                        loop {
+                                            let step = std.json.Cursor.next_elem(mut tit)?
+                                            let .Some(tc) = step else { break }
+                                            let idx = std.json.Cursor.opt_u64(tc, "index")? ?? 0
+                                            ensure_call_slot(mut acc, idx)
+                                            if std.json.Cursor.opt_str(tc, "id")? is .Some(v) {
+                                                acc.calls[idx].id.push(v)
+                                            }
+                                            match std.json.Cursor.opt_field(tc, "function")? {
+                                                .Some(f) => {
+                                                    if std.json.Cursor.opt_str(f, "name")? is .Some(v) {
+                                                        acc.calls[idx].name.push(v)
+                                                    }
+                                                    if std.json.Cursor.opt_str(f, "arguments")? is .Some(v) {
+                                                        acc.calls[idx].arguments.push(v)
+                                                    }
+                                                },
+                                                .None => {},
+                                            }
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                                match std.json.Cursor.opt_field(delta, "function_call")? {
+                                    .Some(fc) => {
+                                        if acc.calls.len() == 0 { acc.calls.push(CallAcc {}) }
+                                        if std.json.Cursor.opt_str(fc, "name")? is .Some(v) {
+                                            acc.calls[0].name.push(v)
+                                        }
+                                        if std.json.Cursor.opt_str(fc, "arguments")? is .Some(v) {
+                                            acc.calls[0].arguments.push(v)
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok { return (out_text, out_think) }
+    (out_text, out_think)
+}
+
+/// Applies one Anthropic Messages SSE event to `acc`; returns the (text, thinking) deltas.
+fn apply_anthropic_chunk(mut acc: StreamAcc, data: str) -> (str, str) {
+    let out_text = ""
+    let out_think = ""
+    let bytes = std.bytes.of_str(data)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let ok: bool = try {
+        let kind = std.json.Cursor.opt_str(c, "type")? ?? ""
+        if kind == "message_start" {
+            match std.json.Cursor.opt_field(c, "message")? {
+                .Some(m) => {
+                    match std.json.Cursor.opt_field(m, "usage")? {
+                        .Some(u) => {
+                            if std.json.Cursor.opt_u64(u, "input_tokens")? is .Some(v) { acc.prompt_tokens = v }
+                            if std.json.Cursor.opt_u64(u, "cache_read_input_tokens")? is .Some(v) { acc.cached_tokens = v }
+                            if std.json.Cursor.opt_u64(u, "output_tokens")? is .Some(v) { acc.completion_tokens = v }
+                            if std.json.Cursor.opt_f64(u, "cost")? is .Some(v) { acc.cost = Option<f64>.Some(v) }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        } else if kind == "content_block_start" {
+            let idx = std.json.Cursor.opt_u64(c, "index")? ?? 0
+            match std.json.Cursor.opt_field(c, "content_block")? {
+                .Some(block) => {
+                    let bkind = std.json.Cursor.opt_str(block, "type")? ?? ""
+                    if bkind == "tool_use" {
+                        ensure_call_slot(mut acc, idx)
+                        if std.json.Cursor.opt_str(block, "id")? is .Some(v) { acc.calls[idx].id = v.clone() }
+                        if std.json.Cursor.opt_str(block, "name")? is .Some(v) { acc.calls[idx].name = v.clone() }
+                    } else if bkind == "text" {
+                        if std.json.Cursor.opt_str(block, "text")? is .Some(t) && !t.is_empty() {
+                            out_text.push(t)
+                            acc.text.push_str(t)
+                        }
+                    } else if bkind == "thinking" {
+                        if std.json.Cursor.opt_str(block, "thinking")? is .Some(t) && !t.is_empty() {
+                            out_think.push(t)
+                            acc.think.push_str(t)
+                        }
+                    }
+                },
+                .None => {},
+            }
+        } else if kind == "content_block_delta" {
+            let idx = std.json.Cursor.opt_u64(c, "index")? ?? 0
+            match std.json.Cursor.opt_field(c, "delta")? {
+                .Some(delta) => {
+                    let dkind = std.json.Cursor.opt_str(delta, "type")? ?? ""
+                    if dkind == "text_delta" {
+                        if std.json.Cursor.opt_str(delta, "text")? is .Some(t) && !t.is_empty() {
+                            out_text.push(t)
+                            acc.text.push_str(t)
+                        }
+                    } else if dkind == "thinking_delta" {
+                        if std.json.Cursor.opt_str(delta, "thinking")? is .Some(t) && !t.is_empty() {
+                            out_think.push(t)
+                            acc.think.push_str(t)
+                        }
+                    } else if dkind == "input_json_delta" {
+                        if std.json.Cursor.opt_str(delta, "partial_json")? is .Some(t) && !t.is_empty() {
+                            ensure_call_slot(mut acc, idx)
+                            acc.calls[idx].arguments.push(t)
+                        }
+                    }
+                },
+                .None => {},
+            }
+        } else if kind == "message_delta" {
+            match std.json.Cursor.opt_field(c, "usage")? {
+                .Some(u) => {
+                    if std.json.Cursor.opt_u64(u, "output_tokens")? is .Some(v) { acc.completion_tokens = v }
+                    if std.json.Cursor.opt_u64(u, "input_tokens")? is .Some(v) { acc.prompt_tokens = v }
+                    if std.json.Cursor.opt_u64(u, "cache_read_input_tokens")? is .Some(v) { acc.cached_tokens = v }
+                    if std.json.Cursor.opt_f64(u, "cost")? is .Some(v) { acc.cost = Option<f64>.Some(v) }
+                },
+                .None => {},
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok { return (out_text, out_think) }
+    (out_text, out_think)
+}
+
+/// Turns the accumulated stream state into a Reply.
+fn finish_stream(acc: StreamAcc) -> Reply {
+    let content_s = std.bytes.Bytes.to_str(acc.text) ?? ""
+    let think_s = std.bytes.Bytes.to_str(acc.think) ?? ""
+    let pt = acc.prompt_tokens
+    let ct = acc.completion_tokens
+    let cached = acc.cached_tokens
+    let cost = acc.cost
+    let calls: Vec<freehand.wire.ToolCall> = []
+    for ca in acc.calls {
+        if ca.name.is_empty() { continue }
+        let arguments = if ca.arguments.is_empty() { "{}" } else { ca.arguments.clone() }
+        calls.push(freehand.wire.ToolCall {
+            id: ca.id.clone(),
+            function: freehand.wire.FnCall { name: ca.name.clone(), arguments: arguments },
+        })
+    }
+    Reply {
+        content: if content_s.is_empty() { Option<str>.None } else { Option<str>.Some(content_s) },
+        calls: move calls,
+        usage: freehand.meter.Usage { prompt_tokens: pt, completion_tokens: ct, cached_tokens: cached, cost_usd: cost },
+        thinking: if think_s.is_empty() { Option<str>.None } else { Option<str>.Some(think_s) },
+        streamed: true,
+    }
+}
+
+fn stream_empty(r: Reply) -> bool {
+    let no_text = match r.content { .Some(t) => t.is_empty(), .None => true }
+    let no_think = match r.thinking { .Some(t) => t.is_empty(), .None => true }
+    no_text && no_think && r.calls.len() == 0
+}
+
+fn fallback_status(status: u16) -> bool {
+    status == 400 || status == 404 || status == 405 || status == 415 || status == 422 || status == 501
+}
+
+/// Streams one OpenAI-compatible Chat Completions turn, calling `on_delta(text, is_thinking)`.
+fn stream_chat(
+    cfg: freehand.config.Config,
+    key: Option<str>,
+    system: str,
+    messages: Vec<freehand.wire.Msg>,
+    tools: Vec<freehand.wire.ToolDef>,
+    on_delta: |str, bool| -> bool,
+) -> Reply
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+    fails { Error }
+{
+    let all: Vec<freehand.wire.Msg> = []
+    if !system.is_empty() {
+        all.push(freehand.wire.Msg { role: "system", content: .Some(system.clone()) })
+    }
+    for m in messages { all.push(m.clone()) }
+    let choice: Option<str> = if tools.len() > 0 { Option<str>.Some("auto") } else { Option<str>.None }
+    let effort: Option<str> = if cfg.reasoning_effort.is_empty() {
+        Option<str>.None
+    } else {
+        Option<str>.Some(cfg.reasoning_effort.clone())
+    }
+    let request = freehand.wire.ChatRequest {
+        model: cfg.model.clone(),
+        messages: move all,
+        tools: tools.clone(),
+        tool_choice: choice,
+        reasoning_effort: effort,
+        stream: true,
+        stream_options: .Some(freehand.wire.StreamOptions { include_usage: true }),
+    }
+    let url = freehand.wire.join_url(cfg.api_base, "/chat/completions")
+    let plain0 = http.ClientRequest.post(url).with_json(request).with_timeout(model_timeout())
+    let plain = plain0.with_header("Accept", "text/event-stream") catch {
+        _ => fail Error.Bad { detail: "the stream request could not be built" },
+    }
+    let authorized = apply_headers(move plain, cfg, key)?
+    let s: http.HttpStream = http.HttpStream.open(authorized, stream_config(cfg)) catch {
+        http.ClientError.Response { status, body, .. } => fail Error.Bad { detail: "HTTP $status from the model service: ${snippet(body.view_of())}" },
+        http.ClientError.Request { kind, .. } => fail Error.Bad { detail: "could not reach the model service: $kind" },
+    }
+    defer http.HttpStream.close(move s)
+    if s.status() != 200 {
+        let body: Vec<u8> = s.read_all_bytes() catch {
+            http.ClientError.Request { .. } => [],
+            http.ClientError.Response { .. } => [],
+        }
+        fail Error.Http { status: s.status(), body: snippet(body.view_of()) }
+    }
+    let parser = http.SseParser.new()
+    let acc = new_stream_acc()
+    loop {
+        let step = s.next_sse(mut parser) catch {
+            _ => fail Error.Bad { detail: "the model stream was interrupted" },
+        }
+        let .Some(ev) = step else { break }
+        let data = ev.data.clone()
+        let trimmed = data.trim()
+        if trimmed.is_empty() { continue }
+        if trimmed == "[DONE]" { break }
+        let (text, think) = apply_chat_chunk(mut acc, data)
+        if !think.is_empty() {
+            if !on_delta(think.clone(), true) { break }
+        }
+        if !text.is_empty() {
+            if !on_delta(text.clone(), false) { break }
+        }
+    }
+    finish_stream(acc)
+}
+
+/// Streams one Anthropic Messages turn, calling `on_delta(text, is_thinking)`.
+fn stream_anthropic(
+    cfg: freehand.config.Config,
+    key: Option<str>,
+    system: str,
+    messages: Vec<freehand.wire.Msg>,
+    tools: Vec<freehand.wire.ToolDef>,
+    on_delta: |str, bool| -> bool,
+) -> Reply
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+    fails { Error }
+{
+    let body = with_stream_flag(build_anthropic_body(cfg, system, messages, tools))
+    let url = freehand.wire.join_url(cfg.api_base, "/messages")
+    let plain0 = http.ClientRequest.post(url).with_json_body(body).with_timeout(model_timeout())
+    let plain = plain0.with_header("Accept", "text/event-stream") catch {
+        _ => fail Error.Bad { detail: "the stream request could not be built" },
+    }
+    let authorized = apply_headers(move plain, cfg, key)?
+    let s: http.HttpStream = http.HttpStream.open(authorized, stream_config(cfg)) catch {
+        http.ClientError.Response { status, body, .. } => fail Error.Bad { detail: "HTTP $status from the model service: ${snippet(body.view_of())}" },
+        http.ClientError.Request { kind, .. } => fail Error.Bad { detail: "could not reach the model service: $kind" },
+    }
+    defer http.HttpStream.close(move s)
+    if s.status() != 200 {
+        let body: Vec<u8> = s.read_all_bytes() catch {
+            http.ClientError.Request { .. } => [],
+            http.ClientError.Response { .. } => [],
+        }
+        fail Error.Http { status: s.status(), body: snippet(body.view_of()) }
+    }
+    let parser = http.SseParser.new()
+    let acc = new_stream_acc()
+    loop {
+        let step = s.next_sse(mut parser) catch {
+            _ => fail Error.Bad { detail: "the model stream was interrupted" },
+        }
+        let .Some(ev) = step else { break }
+        let data = ev.data.clone()
+        let trimmed = data.trim()
+        if trimmed.is_empty() { continue }
+        let (text, think) = apply_anthropic_chunk(mut acc, data)
+        if !think.is_empty() {
+            if !on_delta(think.clone(), true) { break }
+        }
+        if !text.is_empty() {
+            if !on_delta(text.clone(), false) { break }
+        }
+    }
+    finish_stream(acc)
+}
+
+/// Sends one model turn over a streaming connection; falls back to a buffered call for services
+/// that do not stream (or answer with plain JSON). Deltas go to `on_delta(text, is_thinking)`.
+pub fn call_stream(
+    cfg: freehand.config.Config,
+    key: Option<str>,
+    system: str,
+    messages: Vec<freehand.wire.Msg>,
+    tools: Vec<freehand.wire.ToolDef>,
+    on_delta: |str, bool| -> bool,
+) -> Reply
+    needs { http.Client, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+    fails { Error }
+{
+    let reply: Reply = try {
+        if cfg.api_style == "anthropic" {
+            stream_anthropic(cfg, key, system, messages, tools, on_delta)?
+        } else {
+            stream_chat(cfg, key, system, messages, tools, on_delta)?
+        }
+    } catch {
+        Error.Http { status, body } => {
+            if fallback_status(status) {
+                call(cfg, key, system, messages, tools)?
+            } else {
+                fail Error.Http { status, body }
+            }
+        },
+        Error.Bad { detail } => fail Error.Bad { detail },
+    }
+    if stream_empty(reply) {
+        call(cfg, key, system, messages, tools)?
+    } else {
+        reply
+    }
+}
+
+// ---- model list ---------------------------------------------------------------------------------- //
+
+/// One model the provider lists, with its context window when reported.
+pub struct ModelInfo {
+    pub id: str,
+    pub context: u64 = 0,
+}
+
+/// `GET {models_base}/models`: every model's id and context window (0 when the service does not say).
+pub fn list_models_full(cfg: freehand.config.Config, key: Option<str>) -> Vec<ModelInfo> needs { http.Client } fails { Error } {
+    let base = if cfg.models_base.is_empty() { cfg.api_base.clone() } else { cfg.models_base.clone() }
+    let url = freehand.wire.join_url(base, "/models")
+    let plain = http.ClientRequest.get(url).with_timeout(model_timeout())
+    let authorized = apply_headers(move plain, cfg, key)?
+    let resp = http.Client.execute(authorized) catch {
+        http.ClientError.Response { status, body, .. } => fail Error.Bad { detail: "HTTP $status from the model service: ${snippet(body.view_of())}" },
+        http.ClientError.Request { kind, .. } => fail Error.Bad { detail: "could not reach the model service: $kind" },
+    }
+    if resp.status != 200 {
+        fail Error.Http { status: resp.status, body: snippet(resp.body.view_of()) }
+    }
+    try {
+        let c = std.json.Cursor.new(resp.body.view_of())
+        let data = std.json.Cursor.field(c, "data")?
+        let it = data
+        let out: Vec<ModelInfo> = []
+        loop {
+            let step = std.json.Cursor.next_elem(mut it)?
+            let .Some(m) = step else { break }
+            if std.json.Cursor.opt_str(m, "id")? is .Some(id) {
+                let context: u64 = 0
+                match std.json.Cursor.opt_field(m, "limit")? {
+                    .Some(lim) => { context = std.json.Cursor.u64_or(lim, "context", 0)? },
+                    .None => {},
+                }
+                out.push(ModelInfo { id: id, context: context })
+            }
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => fail Error.Bad { detail: "malformed model list from the model service" },
+    }
+}
+
+/// `GET {models_base}/models`: the model ids the service offers.
+pub fn list_models(cfg: freehand.config.Config, key: Option<str>) -> Vec<str> needs { http.Client } fails { Error } {
+    let full = list_models_full(cfg, key)?
+    let ids: Vec<str> = []
+    for m in full { ids.push(m.id.clone()) }
+    ids
+}
+
+// ---- tests --------------------------------------------------------------------------------------- //
+
+test "parse_reply reads a reply with one tool call and usage" {
+    let body = b"{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_9\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\",\\\"timeout_s\\\":5}\"}}]}}],\"usage\":{\"prompt_tokens\":101,\"completion_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":40}}}"
+    let reply = parse_reply(body)?
+    assert reply.content is .None
+    assert reply.calls.len() == 1
+    assert reply.calls[0].id == "call_9"
+    assert reply.calls[0].function.name == "bash"
+    assert reply.calls[0].function.arguments == "{\"command\":\"ls\",\"timeout_s\":5}"
+    assert reply.usage.prompt_tokens == 101
+    assert reply.usage.completion_tokens == 7
+    assert reply.usage.cached_tokens == 40
+    assert reply.usage.cost_usd is .None
+}
+
+test "parse_reply reads a plain text reply" {
+    let body = b"{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"done, see out.txt\"}}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":5}}"
+    let reply = parse_reply(body)?
+    assert reply.calls.len() == 0
+    assert reply.content == .Some("done, see out.txt")
+    assert reply.usage.prompt_tokens == 50
+    assert reply.usage.cached_tokens == 0
+}
+
+test "parse_reply keeps the cost OpenCode Console reports" {
+    let body = b"{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":300,\"cost\":0.00412}}"
+    let reply = parse_reply(body)?
+    assert reply.usage.cost_usd is .Some(c) && c > 0.004 && c < 0.0042
+}
+
+test "parse_reply rejects a body with no choices" {
+    assert (try parse_reply(b"{\"error\":\"nope\"}")) is .Err(_)
+}
+
+test "parse_anthropic_reply reads text and tool_use blocks" {
+    let body = b"{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"let me look\"},{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash\",\"input\":{\"command\":\"ls -la\",\"timeout_s\":15}}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":80,\"output_tokens\":12,\"cache_read_input_tokens\":20}}"
+    let reply = parse_anthropic_reply(body)?
+    assert reply.content == .Some("let me look")
+    assert reply.calls.len() == 1
+    assert reply.calls[0].id == "toolu_1"
+    assert reply.calls[0].function.name == "bash"
+    assert reply.calls[0].function.arguments == "{\"command\":\"ls -la\",\"timeout_s\":15}"
+    assert reply.usage.prompt_tokens == 80
+    assert reply.usage.completion_tokens == 12
+    assert reply.usage.cached_tokens == 20
+}
+
+test "parse_anthropic_reply reads a final text reply with no tool" {
+    let body = b"{\"content\":[{\"type\":\"text\",\"text\":\"all done\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":3}}"
+    let reply = parse_anthropic_reply(body)?
+    assert reply.calls.len() == 0
+    assert reply.content == .Some("all done")
+}
+
+test "build_anthropic_body merges tool results and notes into one user turn" {
+    let cfg = freehand.config.Config { model: "claude-x", max_tokens: 1024, ..freehand.config.Config {} }
+    let messages: Vec<freehand.wire.Msg> = [
+        freehand.wire.Msg { role: "user", content: .Some("run it") },
+        freehand.wire.Msg {
+            role: "assistant",
+            content: .None,
+            tool_calls: .Some([freehand.wire.ToolCall {
+                id: "toolu_1",
+                function: freehand.wire.FnCall { name: "bash", arguments: "{\"command\":\"ls\",\"timeout_s\":5}" },
+            }]),
+        },
+        freehand.wire.Msg { role: "tool", tool_call_id: .Some("toolu_1"), content: .Some("a.txt") },
+        freehand.wire.Msg { role: "user", content: .Some("[turn 1]") },
+    ]
+    let tools: Vec<freehand.wire.ToolDef> = [freehand.wire.bash_tool()]
+    let body = build_anthropic_body(cfg, "be brief", messages, tools)
+    assert body.starts_with("{\"model\":\"claude-x\",\"max_tokens\":1024,\"system\":\"be brief\",\"messages\":[")
+    assert body.contains("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"run it\"}]}")
+    assert body.contains("{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash\",\"input\":{\"command\":\"ls\",\"timeout_s\":5}}]}")
+    assert body.contains("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"a.txt\"},{\"type\":\"text\",\"text\":\"[turn 1]\"}]}")
+    assert body.contains("\"input_schema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"the bash command to run\"},\"timeout_s\":{\"type\":\"integer\",\"description\":\"seconds before the command is killed\"}},\"required\":[\"command\"]}")
+}

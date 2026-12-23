@@ -1,0 +1,361 @@
+namespace freehand.agent
+
+/// Why a run stopped before the model gave a final reply.
+pub struct Stop {
+    pub message: str,
+}
+
+/// Where one session lives on disk, mirroring FreeHand's layout.
+pub struct Paths {
+    pub session: str,
+    pub prompt_md: str,
+    pub config_json: str,
+    pub task_md: str,
+    pub transcript: str,
+    pub result_md: str,
+    pub outputs: str,
+}
+
+pub fn paths(session: str) -> Paths {
+    Paths {
+        session: session.clone(),
+        prompt_md: "$session/prompt.md",
+        config_json: "$session/config.json",
+        task_md: "$session/task.md",
+        transcript: "$session/transcript.json",
+        result_md: "$session/result.md",
+        outputs: "$session/log/outputs",
+    }
+}
+
+fn read_or_stop(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Stop { message: "cannot read $path" },
+        std.Malformed { .. } => fail Stop { message: "$path is not valid UTF-8" },
+    }
+}
+
+fn write_or_stop(path: str, text: str) needs { std.sys.Fs } fails { Stop } {
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { .. } => fail Stop { message: "cannot write $path" },
+    }
+}
+
+/// `Fs.exists`, with an unreadable path treated as absent.
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// A rough token count for a transcript (chars / 4), for the context-edit animation.
+fn est_tokens(items: Vec<freehand.wire.Msg>) -> u64 {
+    let chars: u64 = 0
+    for m in items {
+        chars += 12
+        if m.content is .Some(t) { chars += t.len() }
+        if m.tool_calls is .Some(calls) {
+            for c in calls {
+                chars += c.function.name.len() + c.function.arguments.len() + 16
+            }
+        }
+    }
+    chars / 4
+}
+
+/// One string argument out of a tool call's JSON, for display in the activity line.
+fn tool_arg(arguments: str, key: str) -> str {
+    let bytes = std.bytes.of_str(arguments)
+    let c = std.json.Cursor.new(bytes.view_of())
+    std.json.Cursor.opt_str(c, key) catch { std.json.Bad { .. } => Option<str>.None } ?? ""
+}
+
+/// One unsigned-integer argument out of a tool call's JSON.
+fn tool_u64(arguments: str, key: str, fallback: u64) -> u64 {
+    let bytes = std.bytes.of_str(arguments)
+    let c = std.json.Cursor.new(bytes.view_of())
+    std.json.Cursor.opt_u64(c, key) catch { std.json.Bad { .. } => Option<u64>.None } ?? fallback
+}
+
+fn enabled_tool_names(cfg: freehand.config.Config) -> str {
+    let out = ""
+    if freehand.plugins.enabled(cfg, "bash") { out.push("bash ") }
+    if freehand.plugins.enabled(cfg, "edit") { out.push("edit ") }
+    if freehand.plugins.enabled(cfg, "web") { out.push("web_search web_fetch ") }
+    if out.is_empty() { out.push("none") }
+    out.trim()
+}
+
+/// The model's tool-call arguments: the command, and its per-call timeout.
+fn bash_args(arguments: str, default_timeout: u64) -> (str, u64) {
+    let bytes = std.bytes.of_str(arguments)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let command = std.json.Cursor.opt_str(c, "command") catch { std.json.Bad { .. } => Option<str>.None } ?? ""
+    let timeout = std.json.Cursor.u64_or(c, "timeout_s", default_timeout) catch { std.json.Bad { .. } => default_timeout }
+    (command, timeout)
+}
+
+/// The transcript on disk when it differs from what the harness last wrote: the model edited its
+/// own context. `last_written` is the exact text the harness saved last.
+fn edited_transcript(path: str, last_written: str) -> Option<(Vec<freehand.wire.Msg>, str)> needs { std.sys.Fs } fails { Stop } {
+    if !exists(path) { return Option<(Vec<freehand.wire.Msg>, str)>.None }
+    let raw = read_or_stop(path)?
+    if raw == last_written { return Option<(Vec<freehand.wire.Msg>, str)>.None }
+    let items: Vec<freehand.wire.Msg> = std.json.decode<Vec<freehand.wire.Msg>>(raw.clone()) catch {
+        std.json.Bad { .. } => fail Stop { message: "the edited $path is not a valid message array; fix it or restore it" },
+    }
+    Option<(Vec<freehand.wire.Msg>, str)>.Some((items, raw))
+}
+
+/// The one ReAct loop. Sends the conversation to the model, runs the bash calls it makes, appends
+/// their results, and stops at the first reply with no tool call: that reply is the task's result.
+/// Between turns, an edited `transcript.json` on disk replaces the in-memory transcript, so the
+/// model manages its own context.
+pub fn run(cfg: freehand.config.Config, key: Option<str>, session: str, user_prompt: str, reporter: freehand.events.Reporter) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup }
+    fails { Stop }
+{
+    let p = paths(session)
+    std.sys.Fs.make_dir_all(p.outputs) catch {
+        std.sys.IoError { .. } => fail Stop { message: "cannot create the session directory ${p.session}" },
+    }
+
+    // prompt.md is written once, as the paper gives it; from then on the file is the model's own.
+    // The prompt plugin owns it: disabled, there is no system message at all.
+    let system: str = if !freehand.plugins.enabled(cfg, "prompt") {
+        ""
+    } else if exists(p.prompt_md) {
+        read_or_stop(p.prompt_md)?
+    } else {
+        let fresh = freehand.prompt.render(p.transcript)
+        write_or_stop(p.prompt_md, fresh)?
+        fresh
+    }
+
+    // A session continues from its transcript; a new one is seeded with the task.
+    let messages: Vec<freehand.wire.Msg> = if exists(p.transcript) {
+        let raw = read_or_stop(p.transcript)?
+        let loaded: Vec<freehand.wire.Msg> = std.json.decode<Vec<freehand.wire.Msg>>(raw) catch {
+            std.json.Bad { .. } => fail Stop { message: "${p.transcript} is not a valid transcript: it must be a JSON array of messages" },
+        }
+        if !user_prompt.is_empty() {
+            loaded.push(freehand.wire.Msg { role: "user", content: .Some(user_prompt.clone()) })
+        }
+        loaded
+    } else {
+        if user_prompt.is_empty() {
+            fail Stop { message: "no prompt: pass the task as arguments, or pipe it to stdin" }
+        }
+        write_or_stop(p.task_md, user_prompt)?
+        [freehand.wire.Msg { role: "user", content: .Some(user_prompt.clone()) }]
+    }
+
+    let extra = cfg.context_extra.trim()
+    let effective_system: str = if extra.is_empty() {
+        system.clone()
+    } else if system.is_empty() {
+        extra.clone()
+    } else {
+        "${system}\n\n${extra}"
+    }
+    let tools: Vec<freehand.wire.ToolDef> = freehand.plugins.tools(cfg)
+    let totals = freehand.meter.Totals {}
+    let start = std.sys.Clock.now()
+    let last_written = std.json.encode(messages.clone())
+    write_or_stop(p.transcript, last_written)?
+    let saved_len: u64 = messages.len()
+
+    loop (turn: u64 = 1) {
+        if turn > cfg.max_turns {
+            fail Stop { message: "max_turns (${cfg.max_turns}) reached without a final reply" }
+        }
+
+        // The model may have edited its context between turns: adopt its version.
+        match edited_transcript(p.transcript, last_written)? {
+            .Some((edited, raw)) => {
+                let before_tokens = est_tokens(messages)
+                let after_tokens = est_tokens(edited)
+                messages = move edited
+                last_written = raw
+                saved_len = messages.len()
+                reporter.context_edit(before_tokens, after_tokens)
+            },
+            .None => {},
+        }
+
+        let reply = freehand.provider.call_stream(
+            cfg, key, effective_system, messages, tools,
+            |chunk: str, is_thinking: bool| -> bool {
+                if is_thinking {
+                    reporter.think_delta(chunk)
+                } else {
+                    reporter.text_delta(chunk)
+                }
+                true
+            },
+        ) catch {
+            e => fail Stop { message: freehand.provider.explain(e) },
+        }
+        totals.turns = turn
+        totals.calls += 1
+        totals.record(reply.usage, cfg.cost_in_per_mtok, cfg.cost_out_per_mtok)
+        let last_context = reply.usage.prompt_tokens
+        let cost_text: str = if totals.cost_usd > 0.0 { freehand.meter.fmt_cost(totals.cost_usd) } else { "" }
+        reporter.meter(last_context, cost_text)
+
+        // When the reply was streamed into the UI its deltas are already on screen, so the final
+        // event must not add the same text/thinking a second time. Headless still echoes it.
+        let streamed_ui = reply.streamed && reporter.sink is .Some(_)
+        if reply.thinking is .Some(thought) && !thought.is_empty() && !streamed_ui {
+            reporter.thinking(thought)
+        }
+        // Interim text (before a tool call) goes to the UI as it comes; a final reply is the turn
+        // result, so the UI shows it once (headless still echoes it to stderr).
+        let has_calls = !reply.calls.is_empty()
+        if !streamed_ui && reply.content is .Some(text) && !text.is_empty() && (has_calls || reporter.sink is .None) {
+            reporter.assistant(text)
+        }
+
+        if reply.calls.is_empty() {
+            let final_text = reply.content.clone() ?? ""
+            write_or_stop(p.result_md, final_text)?
+            // Keep the final reply in the transcript too, so resuming or continuing the session
+            // shows the answer and the model sees what it last said.
+            messages.push(freehand.wire.Msg {
+                role: "assistant",
+                content: .Some(final_text.clone()),
+            })
+            last_written = std.json.encode(messages.clone())
+            write_or_stop(p.transcript, last_written)?
+            return final_text
+        }
+
+        messages.push(freehand.wire.Msg {
+            role: "assistant",
+            content: reply.content,
+            tool_calls: .Some(reply.calls.clone()),
+        })
+
+        for k in 0..reply.calls.len() {
+            let id = reply.calls[k].id.clone()
+            let name = reply.calls[k].function.name.clone()
+            let arguments = reply.calls[k].function.arguments.clone()
+            let result: freehand.bash.ToolOut = if name == "bash" && freehand.plugins.enabled(cfg, "bash") {
+                let (command, timeout_s) = bash_args(arguments, cfg.bash_timeout_s)
+                reporter.tool_start("$ ${command}")
+                let out = freehand.bash.run(command, timeout_s, cfg.workdir, cfg.tool_output_max_chars, "${p.outputs}/t${turn}_c${k}.txt")
+                let summary: str = if out.timed_out { "timeout" } else { "exit ${out.exit_code}" }
+                reporter.tool_end(summary, out.text)
+                out
+            } else if name == "edit" && freehand.plugins.enabled(cfg, "edit") {
+                let edit_path = tool_arg(arguments, "path")
+                reporter.tool_start("✎ ${edit_path}")
+                let out = freehand.edit.run(arguments, cfg.workdir)
+                let summary: str = if out.ok { "edited" } else { "failed" }
+                reporter.tool_end(summary, out.text)
+                freehand.bash.ToolOut { text: out.text, exit_code: if out.ok { 0 } else { 1 } }
+            } else if name == "web_search" && freehand.plugins.enabled(cfg, "web") {
+                let query = tool_arg(arguments, "query")
+                let limit = tool_u64(arguments, "limit", cfg.web_max_results)
+                reporter.tool_start("⌕ ${query}")
+                let outcome: std.Result<Vec<freehand.web.Result>, freehand.web.Error> = try freehand.web.search(cfg, query, limit)
+                let summary = ""
+                let body = ""
+                let failed = false
+                match outcome {
+                    .Ok(results) => {
+                        summary = "${results.len()} results"
+                        body = freehand.web.format_results(query, results)
+                    },
+                    .Err(e) => {
+                        summary = "failed"
+                        body = "web_search failed: ${freehand.web.explain(e)}"
+                        failed = true
+                    },
+                }
+                reporter.tool_end(summary, body)
+                freehand.bash.ToolOut { text: body, exit_code: if failed { 1 } else { 0 } }
+            } else if name == "web_fetch" && freehand.plugins.enabled(cfg, "web") {
+                let url = tool_arg(arguments, "url")
+                reporter.tool_start("↗ ${url}")
+                let outcome: std.Result<freehand.web.Fetched, freehand.web.Error> = try freehand.web.fetch(cfg, url)
+                let summary = ""
+                let body = ""
+                let failed = false
+                match outcome {
+                    .Ok(page) => {
+                        summary = "fetched ${page.status}"
+                        body = freehand.web.format_fetched(page)
+                    },
+                    .Err(e) => {
+                        summary = "failed"
+                        body = "web_fetch failed: ${freehand.web.explain(e)}"
+                        failed = true
+                    },
+                }
+                reporter.tool_end(summary, body)
+                freehand.bash.ToolOut { text: body, exit_code: if failed { 1 } else { 0 } }
+            } else {
+                freehand.bash.ToolOut { text: "unknown tool $name (enabled tools: ${enabled_tool_names(cfg)})" }
+            }
+            totals.bash_calls += 1
+            messages.push(freehand.wire.Msg {
+                role: "tool",
+                tool_call_id: .Some(id),
+                content: .Some(result.text),
+            })
+        }
+
+        // The model may have edited transcript.json through bash during this turn: keep its version
+        // and append this turn's new items (the assistant tool call and its results) after it.
+        match edited_transcript(p.transcript, last_written)? {
+            .Some((edited, raw)) => {
+                let before = saved_len
+                let tail_count = messages.len() - saved_len
+                let merged: Vec<freehand.wire.Msg> = []
+                let after = edited.len()
+                let before_tokens = est_tokens(messages)
+                for m in move edited { merged.push(m) }
+                for i in saved_len..messages.len() { merged.push(messages[i].clone()) }
+                messages = move merged
+                reporter.context_edit(before_tokens, est_tokens(messages))
+                messages.push(freehand.wire.Msg {
+                    role: "user",
+                    content: .Some("[harness] loaded your edited transcript.json ($before -> $after items); this turn's $tail_count new items were appended after yours."),
+                })
+                last_written = raw
+            },
+            .None => {},
+        }
+
+        if cfg.status_line && freehand.plugins.enabled(cfg, "meter") {
+            let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000
+            let line = freehand.meter.status_line(totals, last_context, elapsed_ms)
+            reporter.status(line)
+            messages.push(freehand.wire.Msg { role: "user", content: .Some(line) })
+        }
+
+        last_written = std.json.encode(messages.clone())
+        write_or_stop(p.transcript, last_written)?
+        saved_len = messages.len()
+        continue(turn + 1)
+    }
+}
+
+test "paths mirror the session layout" {
+    let p = paths("/home/u/.fhb/sessions/s1")
+    assert p.prompt_md == "/home/u/.fhb/sessions/s1/prompt.md"
+    assert p.transcript == "/home/u/.fhb/sessions/s1/transcript.json"
+    assert p.outputs == "/home/u/.fhb/sessions/s1/log/outputs"
+    assert p.result_md == "/home/u/.fhb/sessions/s1/result.md"
+}
+
+test "bash_args reads the command and per-call timeout" {
+    let (command, timeout) = bash_args("{\"command\":\"ls -la\",\"timeout_s\":30}", 120)
+    assert command == "ls -la"
+    assert timeout == 30
+    let (command2, timeout2) = bash_args("{\"command\":\"pwd\"}", 120)
+    assert command2 == "pwd"
+    assert timeout2 == 120
+    let (command3, timeout3) = bash_args("{}", 45)
+    assert command3 == ""
+    assert timeout3 == 45
+}

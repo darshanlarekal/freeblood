@@ -1,0 +1,139 @@
+namespace freehand.bash
+
+/// What one bash call produced, always answerable as text for the transcript.
+pub struct ToolOut {
+    pub text: str,
+    pub exit_code: i64 = -1,
+    pub timed_out: bool = false,
+}
+
+/// How a child ended, as the model sees it.
+fn status_code(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => -number.to_i64(),
+        .Unknown => -1,
+    }
+}
+
+/// Everything one child run captured, whether it exited zero or not.
+struct Outcome {
+    stdout: str = ""
+    stderr: str = ""
+    status: std.sys.Exit = std.sys.Exit.Unknown
+    elapsed_ms: u64 = 0
+    timed_out: bool = false
+    /// The child could not start or was killed by its budget, so nothing ran or nothing was kept.
+    fault: str = ""
+}
+
+fn capture(cmd: std.sys.Command) -> Outcome needs { std.sys.Process } {
+    let out: std.sys.Output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => output,
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut {
+                return Outcome { timed_out: true, fault: "timed out" }
+            }
+            return Outcome { fault: "$kind" }
+        },
+    }
+    Outcome {
+        stdout: out.stdout,
+        stderr: out.stderr,
+        status: out.status,
+        elapsed_ms: out.elapsed_ms,
+        timed_out: out.timed_out,
+    }
+}
+
+/// `text` shortened in the middle when it is longer than `max_chars`, pointing at `full_path`.
+pub fn truncate_middle(text: str, max_chars: u64, full_path: str) -> str {
+    if text.len() <= max_chars { return text.clone() }
+    let keep = max_chars / 2
+    let head_end = text.floor_char_boundary(keep)
+    let tail_start = text.floor_char_boundary(text.len() - keep)
+    let omitted = tail_start - head_end
+    let head: view str = text[0..head_end]
+    let tail: view str = text[tail_start..]
+    "$head\n…[$omitted chars omitted; full output: $full_path]…\n$tail"
+}
+
+/// Runs `command` as `bash -lc` in `workdir`, killed after `timeout_s` seconds. The full combined
+/// output is saved to `out_file`; the transcript sees at most `max_chars` of it, plus a tail with
+/// the exit code and duration, exactly like FreeHand's one tool.
+pub fn run(command: str, timeout_s: u64, workdir: str, max_chars: u64, out_file: str) -> ToolOut
+    needs { std.sys.Process, std.sys.Fs }
+{
+    if command.is_empty() {
+        return ToolOut { text: "bash: no command given; the command was not run" }
+    }
+    if timeout_s < 1 || timeout_s > 86_400 {
+        return ToolOut { text: "bash: timeout_s must be between 1 and 86400 seconds, got $timeout_s; the command was not run" }
+    }
+    let cmd = std.sys.command("bash")
+    std.sys.arg(mut cmd, "-lc")
+    std.sys.arg(mut cmd, command)
+    std.sys.in_dir(mut cmd, workdir)
+    std.sys.timeout(mut cmd, timeout_s * 1_000_000_000)
+    let o = capture(cmd)
+    if o.fault.len() > 0 && o.timed_out {
+        return ToolOut { text: "[killed after ${timeout_s}s timeout]", timed_out: true }
+    }
+    if o.fault.len() > 0 {
+        return ToolOut { text: "bash: could not run: ${o.fault}" }
+    }
+    let combined = if o.stderr.is_empty() {
+        o.stdout
+    } else if o.stdout.is_empty() {
+        o.stderr
+    } else {
+        "${o.stdout}${o.stderr}"
+    }
+    let saved: bool = try {
+        std.sys.write_text(out_file, combined)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let where = if saved { out_file } else { "(full output could not be saved)" }
+    let shown = truncate_middle(combined, max_chars, where)
+    let code = status_code(o.status)
+    let secs = o.elapsed_ms / 1_000
+    let tenths = (o.elapsed_ms % 1_000) / 100
+    let tail = "[exit $code, $secs.$tenths s]"
+    ToolOut {
+        text: if shown.trim().is_empty() { tail } else { "$shown\n$tail" },
+        exit_code: code,
+    }
+}
+
+test "truncate_middle keeps both ends and names the file" {
+    let long = "a"
+    for i in 0..200 { long.push("b") }
+    long.push("c")
+    let cut = truncate_middle(long, 20, "out.txt")
+    assert cut.contains("…[")
+    assert cut.contains("chars omitted; full output: out.txt")
+    assert cut.starts_with("ab")
+    assert cut.ends_with("bc")
+    assert truncate_middle("short", 20, "out.txt") == "short"
+}
+
+test "run reports the exit code and output of a simple command" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = run("printf hello", 10, ".", 1_000, "/tmp/opencode/fhb-test-out.txt")
+        assert out.exit_code == 0
+        assert !out.timed_out
+        assert out.text.starts_with("hello")
+        assert out.text.contains("[exit 0,")
+    }
+}
+
+test "run refuses an out-of-range timeout without running anything" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = run("printf hello", 0, ".", 1_000, "/tmp/opencode/fhb-test-out.txt")
+        assert out.text == "bash: timeout_s must be between 1 and 86400 seconds, got 0; the command was not run"
+        let out2 = run("", 10, ".", 1_000, "/tmp/opencode/fhb-test-out.txt")
+        assert out2.text == "bash: no command given; the command was not run"
+    }
+}

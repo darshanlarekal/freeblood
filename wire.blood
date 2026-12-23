@@ -1,0 +1,207 @@
+namespace freehand.wire
+
+/// One message in an OpenAI-compatible Chat Completions conversation. The transcript on disk is a
+/// JSON array of these, without the system message (that lives in `prompt.md`).
+@derive(std.Json)
+pub struct Msg {
+    pub role: str,
+    @std.Json(omit_empty: true)
+    pub content: Option<str> = Option.None,
+    @std.Json(omit_empty: true)
+    pub tool_calls: Option<Vec<ToolCall>> = Option.None,
+    @std.Json(omit_empty: true)
+    pub tool_call_id: Option<str> = Option.None,
+}
+
+/// A tool call the model made: `{ "id": ..., "type": "function", "function": { name, arguments } }`.
+@derive(std.Json)
+pub struct ToolCall {
+    pub id: str,
+    @std.Json(rename: "type")
+    pub kind: str = "function",
+    pub function: FnCall,
+}
+
+@derive(std.Json)
+pub struct FnCall {
+    pub name: str,
+    /// The arguments as a JSON object encoded in a string, exactly as the API delivers it.
+    pub arguments: str,
+}
+
+@derive(std.Json)
+pub struct ToolDef {
+    @std.Json(rename: "type")
+    pub kind: str = "function",
+    pub function: ToolFn,
+}
+
+@derive(std.Json)
+pub struct ToolFn {
+    pub name: str,
+    pub description: str,
+    pub parameters: Params,
+}
+
+@derive(std.Json)
+pub struct Params {
+    @std.Json(rename: "type")
+    pub kind: str = "object",
+    pub properties: Map<str, Prop>,
+    @std.Json(omit_empty: true)
+    pub required: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct Prop {
+    @std.Json(rename: "type")
+    pub kind: str,
+    @std.Json(omit_empty: true)
+    pub description: Option<str> = Option.None,
+}
+
+/// Streaming request options: ask for a final usage chunk (OpenAI `stream_options`).
+@derive(std.Json, Copy)
+pub struct StreamOptions {
+    pub include_usage: bool = true,
+}
+
+/// One request to `POST {api_base}/chat/completions`.
+@derive(std.Json)
+pub struct ChatRequest {
+    pub model: str,
+    pub messages: Vec<Msg>,
+    @std.Json(omit_empty: true)
+    pub tools: Vec<ToolDef> = [],
+    @std.Json(omit_empty: true)
+    pub tool_choice: Option<str> = Option.None,
+    @std.Json(omit_empty: true)
+    pub reasoning_effort: Option<str> = Option.None,
+    pub stream: bool = false,
+    @std.Json(omit_empty: true)
+    pub stream_options: Option<StreamOptions> = Option.None,
+}
+
+/// The one tool, bash. The description matches FreeHand's: it names no preset workflow, just what
+/// the call does, and points long jobs at `nohup` so the model can manage them itself.
+pub fn bash_tool() -> ToolDef {
+    let properties: Map<str, Prop> = Map.new()
+    properties.insert(
+        "command",
+        Prop { kind: "string", description: .Some("the bash command to run") },
+    )
+    properties.insert(
+        "timeout_s",
+        Prop {
+            kind: "integer",
+            description: .Some("seconds before the command is killed"),
+        },
+    )
+    ToolDef {
+        function: ToolFn {
+            name: "bash",
+            description: "Run a bash command (bash -lc) in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later.",
+            parameters: Params { properties: move properties, required: ["command"] },
+        },
+    }
+}
+
+/// The edit tool: exact string replacement in a file, or file creation with an empty old_string.
+pub fn edit_tool() -> ToolDef {
+    let properties: Map<str, Prop> = Map.new()
+    properties.insert("path", Prop { kind: "string", description: .Some("file path, relative to the workdir (or absolute)") })
+    properties.insert("old_string", Prop { kind: "string", description: .Some("exact text to replace; empty creates a new file") })
+    properties.insert("new_string", Prop { kind: "string", description: .Some("replacement text") })
+    properties.insert("replace_all", Prop { kind: "boolean", description: .Some("replace every occurrence (default false)") })
+    ToolDef {
+        function: ToolFn {
+            name: "edit",
+            description: "Edit a file by replacing an exact string. old_string must match exactly, including whitespace and newlines; if it matches more than once, pass replace_all or include more context. With an empty old_string, create a new file containing new_string.",
+            parameters: Params { properties: move properties, required: ["path", "old_string", "new_string"] },
+        },
+    }
+}
+
+/// The web search tool: query the free web search providers, returning title/URL/snippet results.
+pub fn web_search_tool() -> ToolDef {
+    let properties: Map<str, Prop> = Map.new()
+    properties.insert("query", Prop { kind: "string", description: .Some("the search query") })
+    properties.insert("limit", Prop { kind: "integer", description: .Some("maximum results to return (default from config, at most 10)") })
+    ToolDef {
+        function: ToolFn {
+            name: "web_search",
+            description: "Search the web using free providers (keyed Tavily/Exa/Brave/Serper when API keys are configured, otherwise keyless Parallel/Exa MCP, Tavily keyless, Wikipedia and DuckDuckGo fallbacks). Returns ranked results with title, URL and snippet. Use web_fetch on a result URL to read the page.",
+            parameters: Params { properties: move properties, required: ["query"] },
+        },
+    }
+}
+
+/// The web fetch tool: fetch one URL and return its readable text.
+pub fn web_fetch_tool() -> ToolDef {
+    let properties: Map<str, Prop> = Map.new()
+    properties.insert("url", Prop { kind: "string", description: .Some("the http(s) URL to fetch") })
+    ToolDef {
+        function: ToolFn {
+            name: "web_fetch",
+            description: "Fetch a web page directly and return its readable text: HTML is converted to markdown-like text (headings, links, lists, paragraphs), redirects are followed, and the result is truncated to web_fetch_max_chars.",
+            parameters: Params { properties: move properties, required: ["url"] },
+        },
+    }
+}
+
+/// `base` joined to `path`, without doubling the slash between them.
+pub fn join_url(base: str, path: str) -> str {
+    if base.ends_with("/") {
+        let rest: view str = path[1..]
+        "$base$rest"
+    } else {
+        "$base$path"
+    }
+}
+
+test "join_url keeps one slash" {
+    assert join_url("https://api.example.com/v1", "/chat/completions") == "https://api.example.com/v1/chat/completions"
+    assert join_url("http://127.0.0.1:4000/v1/", "/chat/completions") == "http://127.0.0.1:4000/v1/chat/completions"
+}
+
+test "a tool call message encodes in the API's shape" {
+    let call = ToolCall {
+        id: "call_1",
+        function: FnCall { name: "bash", arguments: "{\"command\":\"ls\"}" },
+    }
+    let m = Msg { role: "assistant", tool_calls: .Some([call]) }
+    let encoded = std.json.encode(m)
+    assert encoded == "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}"
+}
+
+test "a tool result message omits empty fields" {
+    let m = Msg {
+        role: "tool",
+        tool_call_id: .Some("call_1"),
+        content: .Some("done"),
+    }
+    let encoded = std.json.encode(m)
+    assert encoded == "{\"role\":\"tool\",\"content\":\"done\",\"tool_call_id\":\"call_1\"}"
+}
+
+test "the edit tool schema names its required parameters" {
+    let tool = edit_tool()
+    assert tool.function.name == "edit"
+    assert tool.function.parameters.properties.contains("path")
+    assert tool.function.parameters.properties.contains("old_string")
+    assert tool.function.parameters.properties.contains("new_string")
+    assert tool.function.parameters.properties.contains("replace_all")
+    assert tool.function.parameters.required == ["path", "old_string", "new_string"]
+    let encoded = std.json.encode(tool)
+    assert encoded.contains("\"required\":[\"path\",\"old_string\",\"new_string\"]")
+}
+
+test "the bash tool schema names its one required parameter" {
+    let tool = bash_tool()
+    assert tool.function.name == "bash"
+    assert tool.function.parameters.properties.contains("command")
+    assert tool.function.parameters.properties.contains("timeout_s")
+    assert tool.function.parameters.required == ["command"]
+    let encoded = std.json.encode(tool)
+    assert encoded.contains("\"required\":[\"command\"]")
+}

@@ -1,0 +1,111 @@
+namespace freehand.events
+
+/// Event kinds the agent loop reports while a turn runs.
+pub const ASSISTANT: u8 = 1
+pub const TOOL_START: u8 = 2
+pub const TOOL_END: u8 = 3
+pub const STATUS: u8 = 4
+/// The meter after a model call: `text` is the context tokens, `extra` the cost text.
+pub const METER: u8 = 5
+/// The model edited its own transcript: `text` is the old token estimate, `extra` the new one.
+pub const EDIT: u8 = 6
+/// The model's thinking (reasoning) for one call.
+pub const THINKING: u8 = 7
+/// A streamed thinking delta: append to the live thinking block.
+pub const THINK_DELTA: u8 = 8
+/// A streamed reply text delta: append to the live assistant message.
+pub const TEXT_DELTA: u8 = 9
+
+/// One progress event. `text` is the main payload; `extra` carries the tool output for TOOL_END.
+@derive(std.Show)
+pub struct Event {
+    pub kind: u8,
+    pub text: str,
+    pub extra: str = "",
+}
+
+/// Where the loop's progress goes: a channel to a UI when `sink` is set, else stderr printing.
+pub struct Reporter {
+    pub sink: Option<std.sync.Sink<Event>> = Option.None,
+    /// Print assistant text to stderr (headless and line modes).
+    pub echo_text: bool = true,
+    /// Print the meter line to stderr.
+    pub echo_status: bool = true,
+}
+
+/// Reports to stderr: the headless and line-REPL mode.
+pub fn headless(echo_text: bool) -> Reporter {
+    Reporter { echo_text: echo_text, echo_status: true }
+}
+
+/// Reports into a UI's event channel.
+pub fn to_ui(move sink: std.sync.Sink<Event>) -> Reporter {
+    Reporter { sink: .Some(sink), echo_text: false, echo_status: false }
+}
+
+/// Releases the channel handle a UI reporter holds (a no-op for stderr reporters).
+pub fn Reporter.release(move r: Reporter) {
+    match move r.sink {
+        .Some(s) => std.sync.Sink.release(move s),
+        .None => {},
+    }
+}
+
+pub fn Reporter.emit(r: Reporter, kind: u8, text: str, extra: str) {
+    if r.sink is .Some(s) {
+        let _ = s.try_send(Event { kind: kind, text: text.clone(), extra: extra.clone() })
+    }
+}
+
+/// Assistant text of one model call (interim text before a tool call, or the final reply).
+pub fn Reporter.assistant(r: Reporter, text: str) needs { std.sys.Stdio } {
+    if r.sink is .Some(_) {
+        r.emit(ASSISTANT, text, "")
+    } else if r.echo_text {
+        std.sys.Stdio.eprintln(text)
+    }
+}
+
+/// The model's thinking (reasoning content) for one call; the UI decides whether to show it.
+pub fn Reporter.thinking(r: Reporter, text: str) {
+    if r.sink is .Some(_) { r.emit(THINKING, text, "") }
+}
+
+/// One streamed thinking delta (append to the thinking block as it arrives).
+pub fn Reporter.think_delta(r: Reporter, text: str) {
+    if r.sink is .Some(_) { r.emit(THINK_DELTA, text, "") }
+}
+
+/// One streamed reply text delta (append to the assistant message as it arrives).
+pub fn Reporter.text_delta(r: Reporter, text: str) {
+    if r.sink is .Some(_) { r.emit(TEXT_DELTA, text, "") }
+}
+
+/// A bash call is starting.
+pub fn Reporter.tool_start(r: Reporter, command: str) {
+    if r.sink is .Some(_) { r.emit(TOOL_START, command, "") }
+}
+
+/// A bash call finished: `summary` is "exit 0" or "timeout", `output` is the tool result text.
+pub fn Reporter.tool_end(r: Reporter, summary: str, output: str) {
+    if r.sink is .Some(_) { r.emit(TOOL_END, summary, output) }
+}
+
+/// The meter after a model call: context tokens and cost for the footer.
+pub fn Reporter.meter(r: Reporter, tokens: u64, cost_text: str) {
+    if r.sink is .Some(_) { r.emit(METER, "$tokens", cost_text) }
+}
+
+/// The transcript was edited: old and new token estimates, for the context-bar slam.
+pub fn Reporter.context_edit(r: Reporter, before_tokens: u64, after_tokens: u64) {
+    if r.sink is .Some(_) { r.emit(EDIT, "$before_tokens", "$after_tokens") }
+}
+
+/// The meter line appended after a continuing turn.
+pub fn Reporter.status(r: Reporter, line: str) needs { std.sys.Stdio } {
+    if r.sink is .Some(_) {
+        r.emit(STATUS, line, "")
+    } else if r.echo_status {
+        std.sys.Stdio.eprintln(line)
+    }
+}

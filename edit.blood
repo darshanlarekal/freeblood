@@ -1,0 +1,90 @@
+namespace freehand.edit
+
+/// What one edit call produced, always answerable as text for the transcript.
+pub struct EditOut {
+    pub text: str,
+    pub ok: bool = true,
+}
+
+/// Runs the edit tool: replaces `old_string` with `new_string` in `path` (relative to `workdir`), or
+/// creates the file when `old_string` is empty. Fails cleanly as text on ambiguity or a missing match.
+pub fn run(arguments: str, workdir: str) -> EditOut needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(arguments)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let path = std.json.Cursor.opt_str(c, "path") catch { std.json.Bad { .. } => Option<str>.None } ?? ""
+    let old_s = std.json.Cursor.opt_str(c, "old_string") catch { std.json.Bad { .. } => Option<str>.None } ?? ""
+    let new_s = std.json.Cursor.opt_str(c, "new_string") catch { std.json.Bad { .. } => Option<str>.None } ?? ""
+    let replace_all = std.json.Cursor.bool_or(c, "replace_all", false) catch { std.json.Bad { .. } => false }
+    if path.is_empty() {
+        return EditOut { text: "edit: path is required", ok: false }
+    }
+    let full = if path.starts_with("/") { path.clone() } else { "${workdir}/${path}" }
+    let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+    if old_s.is_empty() {
+        if exists {
+            return EditOut { text: "edit: ${path} already exists; pass old_string to replace text in it", ok: false }
+        }
+        std.sys.write_text(full, new_s) catch {
+            std.sys.IoError { .. } => return EditOut { text: "edit: cannot write ${path}", ok: false },
+        }
+        return EditOut { text: "created ${path}" }
+    }
+    if !exists {
+        return EditOut { text: "edit: ${path} not found", ok: false }
+    }
+    let content = std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { .. } => return EditOut { text: "edit: cannot read ${path}", ok: false },
+        std.Malformed { .. } => return EditOut { text: "edit: ${path} is not valid UTF-8", ok: false },
+    }
+    let count: u64 = 0
+    let from: u64 = 0
+    while from <= content.len() {
+        let idx = content.find_from(old_s, from) catch { std.NotFound { .. } => break }
+        count += 1
+        from = idx + old_s.len()
+    }
+    if count == 0 {
+        return EditOut { text: "edit: old_string not found in ${path}", ok: false }
+    }
+    if count > 1 && !replace_all {
+        return EditOut { text: "edit: old_string appears ${count} times in ${path}; pass replace_all or add more context", ok: false }
+    }
+    let updated: str = if replace_all {
+        content.replace(old_s, new_s)
+    } else {
+        let idx = content.find_from(old_s, 0) catch { std.NotFound { .. } => 0 }
+        let before: str = content[0..idx].clone()
+        let after: str = content[idx + old_s.len()..].clone()
+        "${before}${new_s}${after}"
+    }
+    std.sys.write_text(full, updated) catch {
+        std.sys.IoError { .. } => return EditOut { text: "edit: cannot write ${path}", ok: false },
+    }
+    let n: u64 = if replace_all { count } else { 1 }
+    let plural: str = if n == 1 { "" } else { "s" }
+    EditOut { text: "edited ${path} (${n} replacement${plural})" }
+}
+
+test "edit replaces one occurrence, refuses ambiguity, and creates files" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let p = "/tmp/opencode/fhb-edit-tool-test.txt"
+        let _ = try std.sys.write_text(p, "hello world\nhello again\n")
+        let out = run("{\"path\":\"${p}\",\"old_string\":\"world\",\"new_string\":\"blood\"}", "/tmp")
+        assert out.ok
+        assert out.text == "edited ${p} (1 replacement)"
+        let now = std.sys.Fs.read_text(p) ?? ""
+        assert now == "hello blood\nhello again\n"
+        let amb = run("{\"path\":\"${p}\",\"old_string\":\"hello\",\"new_string\":\"bye\"}", "/tmp")
+        assert !amb.ok && amb.text.contains("appears 2 times")
+        let all = run("{\"path\":\"${p}\",\"old_string\":\"hello\",\"new_string\":\"bye\",\"replace_all\":true}", "/tmp")
+        assert all.ok && all.text.contains("2 replacements")
+        let missing = run("{\"path\":\"${p}\",\"old_string\":\"zzz\",\"new_string\":\"x\"}", "/tmp")
+        assert !missing.ok && missing.text.contains("not found")
+        let name = "fhb-edit-new-${std.sys.Clock.now()}.txt"
+        let fresh = "/tmp/opencode/${name}"
+        let created = run("{\"path\":\"${name}\",\"old_string\":\"\",\"new_string\":\"new file\\n\"}", "/tmp/opencode")
+        assert created.ok && created.text == "created ${name}"
+        let text = std.sys.Fs.read_text(fresh) ?? ""
+        assert text == "new file\n"
+    }
+}

@@ -1,0 +1,1245 @@
+namespace freehand.web
+
+// Free web access for the agent: `web_search` over keyed free tiers (Tavily, Exa, Brave, Serper),
+// self-hosted SearXNG, and keyless providers (Parallel MCP, Exa MCP, Tavily keyless, Wikipedia,
+// DuckDuckGo HTML); `web_fetch` fetches a URL directly and converts HTML to readable markdown-ish
+// text. Keys and overrides are read from the environment by `prepare` on the UI/main thread and
+// carried in Config (the forked worker cannot read the environment).
+
+pub enum Error {
+    Http { status: u16, body: str },
+    Bad { detail: str },
+    NoResults { detail: str },
+}
+
+pub fn explain(e: Error) -> str {
+    match e {
+        .Http { status, body } => "HTTP $status: $body",
+        .Bad { detail } => detail.clone(),
+        .NoResults { detail } => detail.clone(),
+    }
+}
+
+/// One search hit.
+pub struct Result {
+    pub title: str,
+    pub url: str,
+    pub snippet: str,
+}
+
+/// One fetched page.
+pub struct Fetched {
+    pub url: str,
+    pub status: u16,
+    pub content_type: str,
+    pub text: str,
+}
+
+/// Fills runtime-only web settings from the environment (called where Env is available).
+pub fn prepare(cfg: freehand.config.Config) -> freehand.config.Config needs { std.sys.Env } {
+    let out = cfg.clone()
+    if out.tavily_api_key.is_empty() { out.tavily_api_key = env_or("TAVILY_API_KEY") }
+    if out.exa_api_key.is_empty() { out.exa_api_key = env_or("EXA_API_KEY") }
+    if out.brave_api_key.is_empty() { out.brave_api_key = env_or("BRAVE_API_KEY") }
+    if out.serper_api_key.is_empty() { out.serper_api_key = env_or("SERPER_API_KEY") }
+    if out.searx_url.is_empty() { out.searx_url = env_or("SEARX_URL") }
+    if out.web_provider.is_empty() || out.web_provider == "auto" {
+        let forced = env_or("FHB_WEB_PROVIDER")
+        if !forced.is_empty() { out.web_provider = forced }
+    }
+    out
+}
+
+fn env_or(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+// ---- small text / JSON helpers ------------------------------------------------------------------- //
+
+fn snippet(body: [u8]) -> str {
+    let text = std.bytes.to_str(body) ?? ""
+    let limit = text.floor_char_boundary(300)
+    let head: view str = text[0..limit]
+    let suffix = if text.len() > limit { "…" } else { "" }
+    "$head$suffix"
+}
+
+fn quote(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+    std.bytes.Bytes.to_str(b) ?? "\"\""
+}
+
+fn clip_snippet(s: str, max: u64) -> str {
+    let out = ""
+    for line in s.split("\n") {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(t)
+    }
+    if out.len() > max {
+        let cut = out.floor_char_boundary(max)
+        let head: view str = out[0..cut]
+        "${head}…"
+    } else {
+        out
+    }
+}
+
+fn clip_text(s: str, max: u64) -> str {
+    if max == 0 || s.len() <= max { return s.clone() }
+    let cut = s.floor_char_boundary(max)
+    let head: view str = s[0..cut]
+    "${head}\n… (truncated at $max chars)"
+}
+
+/// Percent-encodes a query value for a URL.
+pub fn url_encode(s: str) -> str {
+    let out = ""
+    let digits = "0123456789ABCDEF"
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+        if unreserved {
+            std.text.push_char(mut out, std.text.Char(b.to_u32()))
+        } else {
+            out.push("%")
+            let hi = digits.byte((((b >> 4) & 15u8)).to_u64())
+            let lo = digits.byte(((b & 15u8)).to_u64())
+            std.text.push_char(mut out, std.text.Char(hi.to_u32()))
+            std.text.push_char(mut out, std.text.Char(lo.to_u32()))
+        }
+    }
+    out
+}
+
+fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { (b - 48).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else { -1i64 }
+}
+
+fn percent_decode(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 43 {
+            out.push(" ")
+            i += 1
+        } else if b == 37 && i + 2 < s.len() {
+            let hi = hex_val(s.byte(i + 1))
+            let lo = hex_val(s.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                let v = (hi * 16 + lo).to_u32()
+                std.text.push_char(mut out, std.text.Char(v))
+                i += 3
+            } else {
+                let chunk: view str = s[i..i + 1]
+                out.push(chunk)
+                i += 1
+            }
+        } else {
+            let start = i
+            while i < s.len() && s.byte(i) != 37 && s.byte(i) != 43 { i += 1 }
+            out.push(s[start..i])
+        }
+    }
+    out
+}
+
+/// Resolves a `Location` header against the URL it came from.
+pub fn resolve_url(base: str, loc: str) -> str {
+    let l = loc.trim()
+    if l.starts_with("http://") || l.starts_with("https://") { return l.clone() }
+    if l.starts_with("//") {
+        let scheme_end = base.find("://") catch { std.NotFound { .. } => return l.clone() }
+        let scheme: view str = base[0..scheme_end]
+        return "${scheme}:${l}"
+    }
+    let scheme_end = base.find("://") catch { std.NotFound { .. } => return l.clone() }
+    let after = scheme_end + 3
+    let host_rel = base[after..].find("/") catch { std.NotFound { .. } => base.len() - after }
+    let host_end = after + host_rel
+    if l.starts_with("/") {
+        let origin: view str = base[0..host_end]
+        return "${origin}${l}"
+    }
+    let path_part: view str = if host_end < base.len() { base[host_end..] } else { "/" }
+    let slash = path_part.rfind("/") catch { std.NotFound { .. } => 0 }
+    let dir: view str = if slash > 0 { path_part[0..slash + 1] } else { "/" }
+    let origin: view str = base[0..host_end]
+    "${origin}${dir}${l}"
+}
+
+// ---- HTML to readable text ----------------------------------------------------------------------- //
+
+fn find_byte(s: str, ch: u8, from: u64) -> i64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == ch { return i.to_i64() }
+        i += 1
+    }
+    -1i64
+}
+
+fn find_ci(s: str, needle: str, from: u64) -> i64 {
+    let nlen = needle.len()
+    if nlen == 0 || from + nlen > s.len() { return -1i64 }
+    let i = from
+    while i + nlen <= s.len() {
+        let ok = for j in 0..nlen {
+            let a = s.byte(i + j)
+            let b = needle.byte(j)
+            let la = if a >= 65 && a <= 90 { a + 32 } else { a }
+            let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+            if la != lb { break false }
+        } else { true }
+        if ok { return i.to_i64() }
+        i += 1
+    }
+    -1i64
+}
+
+fn strip_comments(s: str) -> str {
+    let out = ""
+    let pos: u64 = 0
+    loop {
+        let a = find_ci(s, "<!--", pos)
+        if a < 0 {
+            out.push(s[pos..])
+            break
+        }
+        let a_u = a.to_u64()
+        out.push(s[pos..a_u])
+        let b = find_ci(s, "-->", a_u)
+        if b < 0 { break }
+        pos = b.to_u64() + 3
+    }
+    out
+}
+
+fn strip_tag_block(s: str, tag: str) -> str {
+    let open = "<${tag}"
+    let close = "</${tag}"
+    let out = ""
+    let pos: u64 = 0
+    loop {
+        let a = find_ci(s, open, pos)
+        if a < 0 {
+            out.push(s[pos..])
+            break
+        }
+        let a_u = a.to_u64()
+        out.push(s[pos..a_u])
+        let b = find_ci(s, close, a_u)
+        if b < 0 { break }
+        let gt = find_byte(s, '>', b.to_u64())
+        if gt < 0 { break }
+        pos = gt.to_u64() + 1
+    }
+    out
+}
+
+fn entity_of(name: view str) -> str {
+    if name == "amp" { "&" }
+    else if name == "lt" { "<" }
+    else if name == "gt" { ">" }
+    else if name == "quot" { "\"" }
+    else if name == "apos" || name == "#39" { "'" }
+    else if name == "nbsp" { " " }
+    else if name == "mdash" { "—" }
+    else if name == "ndash" { "–" }
+    else if name == "hellip" { "…" }
+    else if name == "copy" { "©" }
+    else if name == "reg" { "®" }
+    else if name == "trade" { "™" }
+    else if name == "laquo" { "«" }
+    else if name == "raquo" { "»" }
+    else if name.starts_with("#") {
+        let num = ""
+        let hex = name.len() > 1 && (name.byte(1) == 120 || name.byte(1) == 88)
+        let start: u64 = if hex { 2 } else { 1 }
+        for i in start..name.len() { num.push(name[i..i + 1]) }
+        let v: u64 = if hex {
+            let acc: u64 = 0
+            for i in 0..num.len() {
+                let h = hex_val(num.byte(i))
+                if h < 0 { return "" }
+                acc = acc * 16 + h.to_u64()
+            }
+            acc
+        } else {
+            std.num.parse_u64(num) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        }
+        if v == 0 || v > 0x10FFFF { return "" }
+        let ch = ""
+        std.text.push_char(mut ch, std.text.Char(v.to_u32()))
+        ch
+    } else { "" }
+}
+
+fn decode_entities(s: str) -> str {
+    let out = ""
+    let pos: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 38 {
+            let semi = find_byte(s, ';', i)
+            if semi > 0 && semi.to_u64() - i <= 10 {
+                let ent: view str = s[i + 1..semi.to_u64()]
+                let rep = entity_of(ent)
+                out.push(s[pos..i])
+                if !rep.is_empty() {
+                    out.push(rep)
+                    i = semi.to_u64() + 1
+                } else {
+                    out.push("&")
+                    i += 1
+                }
+                pos = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(s[pos..])
+    out
+}
+
+fn strip_tags(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 60 {
+            let gt = find_byte(s, '>', i)
+            if gt < 0 { break }
+            i = gt.to_u64() + 1
+        } else {
+            let j = find_byte(s, '<', i)
+            let end = if j < 0 { s.len() } else { j.to_u64() }
+            out.push(s[i..end])
+            i = end
+        }
+    }
+    let decoded = decode_entities(out)
+    decoded.trim().clone()
+}
+
+fn extract_title(html: str) -> str {
+    let a = find_ci(html, "<title", 0)
+    if a < 0 { return "" }
+    let gt = find_byte(html, '>', a.to_u64())
+    if gt < 0 { return "" }
+    let b = find_ci(html, "</title", gt.to_u64())
+    if b < 0 { return "" }
+    strip_tags(html[gt.to_u64() + 1..b.to_u64()])
+}
+
+fn tag_name(inner: view str) -> str {
+    let end: u64 = 0
+    while end < inner.len() {
+        let b = inner.byte(end)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 47 { break }
+        end += 1
+    }
+    std.text.lower(inner[0..end])
+}
+
+fn attr_value(tag: view str, name: str) -> str {
+    let low = std.text.lower(tag)
+    let needle = "${name}="
+    let at = low.find(needle) catch { std.NotFound { .. } => low.len() }
+    if at >= low.len() { return "" }
+    let mut_start = at + needle.len()
+    if mut_start >= tag.len() { return "" }
+    let first = tag.byte(mut_start)
+    if first == 34 || first == 39 {
+        let quote_b = first
+        mut_start += 1
+        let end = mut_start
+        while end < tag.len() && tag.byte(end) != quote_b { end += 1 }
+        return decode_entities(tag[mut_start..end]).trim().clone()
+    }
+    let end = mut_start
+    while end < tag.len() {
+        let b = tag.byte(end)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 62 { break }
+        end += 1
+    }
+    decode_entities(tag[mut_start..end]).trim().clone()
+}
+
+fn is_block(name: str) -> bool {
+    name == "p" || name == "div" || name == "section" || name == "article" || name == "header"
+        || name == "footer" || name == "main" || name == "aside" || name == "nav" || name == "table"
+        || name == "tr" || name == "ul" || name == "ol" || name == "pre" || name == "blockquote"
+        || name == "figure" || name == "figcaption" || name == "form" || name == "fieldset"
+        || name == "dl" || name == "dt" || name == "dd" || name == "address" || name == "h1"
+        || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6"
+}
+
+fn ensure_break(mut out: str) {
+    if out.is_empty() { return }
+    let n = out.len()
+    let last = out.byte(n - 1)
+    if last == 10 {
+        if n >= 2 && out.byte(n - 2) == 10 { return }
+        out.push("\n")
+    } else {
+        out.push("\n\n")
+    }
+}
+
+fn ensure_line(mut out: str) {
+    if out.is_empty() { return }
+    if out.byte(out.len() - 1) != 10 { out.push("\n") }
+}
+
+fn append_text(mut out: str, text: str, pre: bool) {
+    let d = decode_entities(text)
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d.byte(i)
+        let is_ws = b == 32 || b == 9 || b == 10 || b == 13
+        if is_ws {
+            if pre {
+                if b == 13 {
+                    if i + 1 < d.len() && d.byte(i + 1) == 10 { i += 1 }
+                    out.push("\n")
+                } else if b == 10 {
+                    out.push("\n")
+                } else {
+                    out.push(" ")
+                }
+            } else if !out.is_empty() {
+                let last = out.byte(out.len() - 1)
+                if last != 10 && last != 32 { out.push(" ") }
+            }
+            i += 1
+        } else {
+            let start = i
+            while i < d.len() {
+                let c = d.byte(i)
+                if c == 32 || c == 9 || c == 10 || c == 13 { break }
+                i += 1
+            }
+            out.push(d[start..i])
+        }
+    }
+}
+
+fn tidy_lines(s: str) -> str {
+    let out = ""
+    let blank = false
+    for raw in s.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() {
+            if !out.is_empty() && !blank { out.push("\n") }
+            blank = true
+        } else {
+            if !out.is_empty() { out.push("\n") }
+            out.push(line)
+            blank = false
+        }
+    }
+    out
+}
+
+/// Converts HTML to readable markdown-ish text: drops scripts/styles/head, turns headings, lists,
+/// links, paragraphs, `<br>` and `<pre>` into text, decodes entities and collapses whitespace.
+pub fn html_to_text(html: str) -> str {
+    let title = extract_title(html)
+    let clean = strip_comments(html)
+    let no_head = strip_tag_block(clean, "head")
+    let no_script = strip_tag_block(no_head, "script")
+    let no_style = strip_tag_block(no_script, "style")
+    let no_noscript = strip_tag_block(no_style, "noscript")
+    let no_svg = strip_tag_block(no_noscript, "svg")
+    let no_tpl = strip_tag_block(no_svg, "template")
+    let out = ""
+    let in_pre = false
+    let link_href = ""
+    let link_pos: u64 = 0
+    let i: u64 = 0
+    while i < no_tpl.len() {
+        let b = no_tpl.byte(i)
+        if b == 60 {
+            let gt_i = find_byte(no_tpl, '>', i)
+            if gt_i < 0 { break }
+            let gt = gt_i.to_u64()
+            let inner: view str = no_tpl[i + 1..gt]
+            let closing = inner.starts_with("/")
+            let inner2: view str = if closing { inner[1..] } else { inner }
+            let tname = tag_name(inner2)
+            if tname == "pre" { in_pre = !closing }
+            if closing {
+                if tname == "li" {
+                    ensure_line(mut out)
+                } else if tname == "td" || tname == "th" {
+                    out.push(" ")
+                } else if tname == "a" {
+                    if !link_href.is_empty() && link_pos <= out.len() {
+                        let pre: view str = out[0..link_pos]
+                        let mid: view str = out[link_pos..]
+                        let label = mid.trim()
+                        if !label.is_empty() {
+                            out = "${pre}[${label}](${link_href})"
+                        }
+                    }
+                    link_href = ""
+                } else if is_block(tname) {
+                    ensure_break(mut out)
+                }
+            } else {
+                if tname == "br" {
+                    out.push("\n")
+                } else if tname == "hr" {
+                    ensure_break(mut out)
+                    out.push("---")
+                } else if tname == "li" {
+                    ensure_line(mut out)
+                    out.push("- ")
+                } else if tname == "h1" || tname == "h2" || tname == "h3" || tname == "h4" || tname == "h5" || tname == "h6" {
+                    ensure_break(mut out)
+                    let level = if tname == "h1" { "#" } else if tname == "h2" { "##" } else if tname == "h3" { "###" } else if tname == "h4" { "####" } else if tname == "h5" { "#####" } else { "######" }
+                    out.push("${level} ")
+                } else if tname == "blockquote" {
+                    ensure_break(mut out)
+                    out.push("> ")
+                } else if tname == "a" {
+                    link_pos = out.len()
+                    link_href = attr_value(inner, "href")
+                    if link_href.starts_with("#") || link_href.starts_with("javascript:") { link_href = "" }
+                } else if tname == "img" {
+                    let alt = attr_value(inner, "alt")
+                    if !alt.is_empty() { out.push("[${alt}]") }
+                } else if is_block(tname) {
+                    ensure_break(mut out)
+                } else if tname == "td" || tname == "th" {
+                    out.push(" ")
+                }
+            }
+            i = gt + 1
+        } else {
+            let next_i = find_byte(no_tpl, '<', i)
+            let end = if next_i < 0 { no_tpl.len() } else { next_i.to_u64() }
+            append_text(mut out, no_tpl[i..end], in_pre)
+            i = end
+        }
+    }
+    let body = tidy_lines(out)
+    if title.is_empty() {
+        body
+    } else if body.is_empty() {
+        "# ${title}"
+    } else {
+        "# ${title}\n\n${body}"
+    }
+}
+
+// ---- HTTP --------------------------------------------------------------------------------------- //
+
+fn timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 10_000,
+        headers_ms: 25_000,
+        total_ms: 45_000,
+        idle_ms: 30_000,
+    }
+}
+
+fn header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { Error } {
+    req.with_header(name, value) catch {
+        _ => fail Error.Bad { detail: "invalid request header $name" },
+    }
+}
+
+fn with_headers(move req: http.ClientRequest, headers: Vec<str>) -> http.ClientRequest fails { Error } {
+    let out = req
+    for h in headers {
+        let idx = h.find(":") catch {
+            std.NotFound { .. } => fail Error.Bad { detail: "header must look like 'Name: Value', got: $h" },
+        }
+        let name: view str = h[0..idx]
+        let value: view str = h[idx + 1..]
+        out = header(out, name.trim(), value.trim())?
+    }
+    out
+}
+
+fn send(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { Error } {
+    http.Client.execute(req) catch {
+        http.ClientError.Response { status, body, .. } => fail Error.Http { status: status, body: snippet(body.view_of()) },
+        http.ClientError.Request { kind, .. } => fail Error.Bad { detail: "request failed: $kind" },
+    }
+}
+
+fn get_text(url: str, headers: Vec<str>) -> str needs { http.Client } fails { Error } {
+    let req0 = http.ClientRequest.get(url).with_timeout(timeout()).with_max_response_bytes(3_000_000)
+    let req = with_headers(req0, headers)?
+    let resp = send(req)?
+    if resp.status != 200 {
+        fail Error.Http { status: resp.status, body: snippet(resp.body.view_of()) }
+    }
+    std.bytes.to_str(resp.body) ?? ""
+}
+
+// ---- web_fetch ---------------------------------------------------------------------------------- //
+
+fn looks_html(ctype: str, raw: str) -> bool {
+    let low = std.text.lower(ctype)
+    if low.contains("html") || low.contains("xml") { return true }
+    let head_end: u64 = std.num.min(200u64, raw.len())
+    let head: view str = raw[0..head_end]
+    let h = std.text.lower(head).trim()
+    h.starts_with("<!doctype html") || h.starts_with("<html") || h.starts_with("<head") || h.starts_with("<body")
+}
+
+/// Fetches a URL (following up to 5 redirects) and returns its readable text.
+pub fn fetch(cfg: freehand.config.Config, raw_url: str) -> Fetched needs { http.Client } fails { Error } {
+    let start_url = raw_url.trim()
+    if !(start_url.starts_with("http://") || start_url.starts_with("https://")) {
+        fail Error.Bad { detail: "url must start with http:// or https://" }
+    }
+    let current = start_url.clone()
+    let redirects: u64 = 0
+    loop {
+        let req0 = http.ClientRequest.get(current).with_timeout(timeout()).with_max_response_bytes(3_000_000)
+        let req1 = header(req0, "User-Agent", "Mozilla/5.0 (X11; Linux x86_64) freeblood/0.1")?
+        let req2 = header(req1, "Accept", "text/html,application/xhtml+xml,application/json;q=0.9,text/plain;q=0.8,*/*;q=0.5")?
+        let req = header(req2, "Accept-Language", "en-US,en;q=0.8")?
+        let resp = send(req)?
+        let status = resp.status
+        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && redirects < 5 {
+            match resp.header("location") {
+                .Some(loc) => {
+                    current = resolve_url(current, loc.trim())
+                    redirects += 1
+                    continue
+                },
+                .None => {},
+            }
+        }
+        if status < 200 || status >= 300 {
+            fail Error.Http { status: status, body: snippet(resp.body.view_of()) }
+        }
+        let ctype = resp.header("content-type") ?? ""
+        let raw = std.bytes.to_str(resp.body) ?? ""
+        let text: str = if looks_html(ctype, raw) {
+            let converted = html_to_text(raw)
+            if converted.trim().is_empty() { "(no readable text)" } else { converted }
+        } else {
+            raw
+        }
+        let limit = if cfg.web_fetch_max_chars > 0 { cfg.web_fetch_max_chars } else { 20000 }
+        return Fetched { url: current.clone(), status: status, content_type: ctype, text: clip_text(text, limit) }
+    }
+}
+
+pub fn format_fetched(f: Fetched) -> str {
+    let ctype: str = if f.content_type.is_empty() { "text/plain" } else { f.content_type.clone() }
+    "URL: ${f.url}\nHTTP ${f.status} · ${ctype}\n\n${f.text}"
+}
+
+// ---- web_search providers ----------------------------------------------------------------------- //
+
+pub fn provider_order(cfg: freehand.config.Config) -> Vec<str> {
+    let p = cfg.web_provider.trim()
+    if !p.is_empty() && p != "auto" {
+        return [p.clone()]
+    }
+    let out: Vec<str> = []
+    if !cfg.tavily_api_key.is_empty() { out.push("tavily") }
+    if !cfg.exa_api_key.is_empty() { out.push("exa") }
+    if !cfg.brave_api_key.is_empty() { out.push("brave") }
+    if !cfg.serper_api_key.is_empty() { out.push("serper") }
+    if !cfg.searx_url.is_empty() { out.push("searxng") }
+    out.push("parallel")
+    out.push("exa-mcp")
+    out.push("tavily-keyless")
+    out.push("wikipedia")
+    out.push("duckduckgo")
+    out
+}
+
+pub fn format_results(query: str, results: Vec<Result>) -> str {
+    if results.len() == 0 { return "no results for \"${query}\"" }
+    let out = "Search results for \"${query}\" (${results.len()}):\n"
+    for i in 0..results.len() {
+        let r = results[i]
+        out.push("\n${i + 1}. ${r.title}\n   ${r.url}\n")
+        if !r.snippet.is_empty() { out.push("   ${r.snippet}\n") }
+    }
+    out
+}
+
+/// Runs a web search through the first provider that answers (keyed free tiers, SearXNG,
+/// keyless Parallel/Exa MCP, Tavily keyless, Wikipedia, DuckDuckGo).
+pub fn search(cfg: freehand.config.Config, query: str, limit: u64) -> Vec<Result> needs { http.Client } fails { Error } {
+    let q = query.trim()
+    if q.is_empty() { fail Error.Bad { detail: "query must not be empty" } }
+    let want = if limit == 0 { cfg.web_max_results } else { limit }
+    let n = std.num.min(if want == 0 { 5 } else { want }, 10)
+    let order = provider_order(cfg)
+    let errors = ""
+    for p in order {
+        let outcome: std.Result<Vec<Result>, Error> = try {
+            if p == "tavily" {
+                tavily(cfg.tavily_api_key, q, n, true)?
+            } else if p == "exa" {
+                exa_keyed(cfg, q, n)?
+            } else if p == "brave" {
+                brave_keyed(cfg, q, n)?
+            } else if p == "serper" {
+                serper_keyed(cfg, q, n)?
+            } else if p == "searxng" {
+                searxng(cfg, q, n)?
+            } else if p == "parallel" {
+                parallel(q, n)?
+            } else if p == "exa-mcp" {
+                exa_mcp(q, n)?
+            } else if p == "tavily-keyless" {
+                tavily("", q, n, false)?
+            } else if p == "wikipedia" {
+                wikipedia(q, n)?
+            } else if p == "duckduckgo" {
+                duckduckgo(q, n)?
+            } else {
+                fail Error.Bad { detail: "unknown web provider '$p'" }
+            }
+        }
+        match outcome {
+            .Ok(results) => {
+                if results.len() > 0 { return results }
+                errors.push("$p: no results\n")
+            },
+            .Err(e) => { errors.push("$p: ${explain(e)}\n") },
+        }
+    }
+    fail Error.NoResults { detail: "no web search provider returned results:\n${errors.trim()}" }
+}
+
+// ---- keyed free tiers --------------------------------------------------------------------------- //
+
+fn parse_tavily(body: [u8]) -> Vec<Result> fails { Error } {
+    try {
+        let c = std.json.Cursor.new(body)
+        let results = std.json.Cursor.field(c, "results")?
+        let out: Vec<Result> = []
+        let it = results
+        loop {
+            let step = std.json.Cursor.next_elem(mut it)?
+            let .Some(e) = step else { break }
+            let title = std.json.Cursor.opt_str(e, "title")? ?? ""
+            let url = std.json.Cursor.opt_str(e, "url")? ?? ""
+            let content = std.json.Cursor.opt_str(e, "content")? ?? ""
+            if !url.is_empty() {
+                out.push(Result { title: title, url: url, snippet: clip_snippet(content, 500) })
+            }
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => fail Error.Bad { detail: "malformed Tavily search JSON" },
+    }
+}
+
+fn tavily(key: str, q: str, n: u64, keyed: bool) -> Vec<Result> needs { http.Client } fails { Error } {
+    let body = "{\"query\":${quote(q)},\"max_results\":$n}"
+    let req0 = http.ClientRequest.post("https://api.tavily.com/search").with_json_body(body).with_timeout(timeout())
+    let req = if keyed {
+        let req1 = header(req0, "Authorization", "Bearer ${key}")?
+        header(req1, "Content-Type", "application/json")?
+    } else {
+        let req1 = header(req0, "X-Tavily-Access-Mode", "keyless")?
+        header(req1, "Content-Type", "application/json")?
+    }
+    let resp = send(req)?
+    if resp.status != 200 {
+        fail Error.Http { status: resp.status, body: snippet(resp.body.view_of()) }
+    }
+    parse_tavily(resp.body.view_of())?
+}
+
+fn exa_keyed(cfg: freehand.config.Config, q: str, n: u64) -> Vec<Result> needs { http.Client } fails { Error } {
+    let body = "{\"query\":${quote(q)},\"numResults\":$n,\"contents\":{\"text\":{\"maxCharacters\":600}}}"
+    let req0 = http.ClientRequest.post("https://api.exa.ai/search").with_json_body(body).with_timeout(timeout())
+    let req1 = header(req0, "x-api-key", cfg.exa_api_key)?
+    let req = header(req1, "Content-Type", "application/json")?
+    let resp = send(req)?
+    if resp.status != 200 {
+        fail Error.Http { status: resp.status, body: snippet(resp.body.view_of()) }
+    }
+    try {
+        let c = std.json.Cursor.new(resp.body.view_of())
+        let results = std.json.Cursor.field(c, "results")?
+        let out: Vec<Result> = []
+        let it = results
+        loop {
+            let step = std.json.Cursor.next_elem(mut it)?
+            let .Some(e) = step else { break }
+            let title = std.json.Cursor.opt_str(e, "title")? ?? ""
+            let url = std.json.Cursor.opt_str(e, "url")? ?? ""
+            let mut_text: Option<str> = std.json.Cursor.opt_str(e, "text")?
+            if mut_text is .None { mut_text = std.json.Cursor.opt_str(e, "summary")? }
+            if mut_text is .None {
+                match std.json.Cursor.opt_field(e, "highlights")? {
+                    .Some(list) => {
+                        let joined = ""
+                        let lit = list
+                        loop {
+                            let s = std.json.Cursor.next_elem(mut lit)?
+                            let .Some(x) = s else { break }
+                            let t = std.json.Cursor.as_str(x)?
+                            if !joined.is_empty() { joined.push(" ") }
+                            joined.push(t)
+                        }
+                        mut_text = Option<str>.Some(joined)
+                    },
+                    .None => {},
+                }
+            }
+            let content = mut_text ?? ""
+            if !url.is_empty() {
+                out.push(Result { title: title, url: url, snippet: clip_snippet(content, 500) })
+            }
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => fail Error.Bad { detail: "malformed Exa search JSON" },
+    }
+}
+
+fn brave_keyed(cfg: freehand.config.Config, q: str, n: u64) -> Vec<Result> needs { http.Client } fails { Error } {
+    let url = "https://api.search.brave.com/res/v1/web/search?q=${url_encode(q)}&count=$n"
+    let req0 = http.ClientRequest.get(url).with_timeout(timeout())
+    let req1 = header(req0, "Accept", "application/json")?
+    let req = header(req1, "X-Subscription-Token", cfg.brave_api_key)?
+    let resp = send(req)?
+    if resp.status != 200 {
+        fail Error.Http { status: resp.status, body: snippet(resp.body.view_of()) }
+    }
+    try {
+        let c = std.json.Cursor.new(resp.body.view_of())
+        let web = std.json.Cursor.field(c, "web")?
+        let results = std.json.Cursor.field(web, "results")?
+        let out: Vec<Result> = []
+        let it = results
+        loop {
+            let step = std.json.Cursor.next_elem(mut it)?
+            let .Some(e) = step else { break }
+            let title = std.json.Cursor.opt_str(e, "title")? ?? ""
+            let url = std.json.Cursor.opt_str(e, "url")? ?? ""
+            let desc = std.json.Cursor.opt_str(e, "description")? ?? ""
+            if !url.is_empty() {
+                out.push(Result { title: title, url: url, snippet: clip_snippet(desc, 500) })
+            }
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => fail Error.Bad { detail: "malformed Brave search JSON" },
+    }
+}
+
+fn serper_keyed(cfg: freehand.config.Config, q: str, n: u64) -> Vec<Result> needs { http.Client } fails { Error } {
+    let body = "{\"q\":${quote(q)},\"num\":$n}"
+    let req0 = http.ClientRequest.post("https://google.serper.dev/search").with_json_body(body).with_timeout(timeout())
+    let req1 = header(req0, "X-API-KEY", cfg.serper_api_key)?
+    let req = header(req1, "Content-Type", "application/json")?
+    let resp = send(req)?
+    if resp.status != 200 {
+        fail Error.Http { status: resp.status, body: snippet(resp.body.view_of()) }
+    }
+    try {
+        let c = std.json.Cursor.new(resp.body.view_of())
+        let organic = std.json.Cursor.field(c, "organic")?
+        let out: Vec<Result> = []
+        let it = organic
+        loop {
+            let step = std.json.Cursor.next_elem(mut it)?
+            let .Some(e) = step else { break }
+            let title = std.json.Cursor.opt_str(e, "title")? ?? ""
+            let url = std.json.Cursor.opt_str(e, "link")? ?? ""
+            let snip = std.json.Cursor.opt_str(e, "snippet")? ?? ""
+            if !url.is_empty() {
+                out.push(Result { title: title, url: url, snippet: clip_snippet(snip, 500) })
+            }
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => fail Error.Bad { detail: "malformed Serper search JSON" },
+    }
+}
+
+fn searxng(cfg: freehand.config.Config, q: str, n: u64) -> Vec<Result> needs { http.Client } fails { Error } {
+    let base = cfg.searx_url.trim()
+    let trimmed: str = if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base.clone() }
+    let url = "${trimmed}/search?q=${url_encode(q)}&format=json&language=en"
+    let req0 = http.ClientRequest.get(url).with_timeout(timeout())
+    let req = header(req0, "Accept", "application/json")?
+    let resp = send(req)?
+    if resp.status != 200 {
+        fail Error.Http { status: resp.status, body: snippet(resp.body.view_of()) }
+    }
+    try {
+        let c = std.json.Cursor.new(resp.body.view_of())
+        let results = std.json.Cursor.field(c, "results")?
+        let out: Vec<Result> = []
+        let it = results
+        loop {
+            let step = std.json.Cursor.next_elem(mut it)?
+            let .Some(e) = step else { break }
+            let title = std.json.Cursor.opt_str(e, "title")? ?? ""
+            let url = std.json.Cursor.opt_str(e, "url")? ?? ""
+            let mut_content: Option<str> = std.json.Cursor.opt_str(e, "content")?
+            if mut_content is .None { mut_content = std.json.Cursor.opt_str(e, "snippet")? }
+            let content = mut_content ?? ""
+            if !url.is_empty() {
+                out.push(Result { title: title, url: url, snippet: clip_snippet(content, 500) })
+            }
+            if out.len() >= n { break }
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => fail Error.Bad { detail: "malformed SearXNG JSON (enable format: json in settings.yml)" },
+    }
+}
+
+// ---- keyless providers -------------------------------------------------------------------------- //
+
+/// Extracts the JSON-RPC message from an SSE or plain JSON MCP response.
+fn extract_rpc_json(text: str) -> str {
+    let fallback = ""
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.starts_with("data:") {
+            let payload = t[5..].trim()
+            if payload.starts_with("{") {
+                if payload.contains("\"result\"") || payload.contains("\"error\"") { return payload.clone() }
+                fallback = payload.clone()
+            }
+        }
+    }
+    if !fallback.is_empty() { return fallback }
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") { trimmed.clone() } else { "" }
+}
+
+fn parse_rpc_result_text(json: str) -> str fails { Error } {
+    let bytes = std.bytes.of_str(json)
+    let err_msg: Option<str> = try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        match std.json.Cursor.opt_field(c, "error")? {
+            .Some(err) => std.json.Cursor.opt_str(err, "message")?,
+            .None => Option<str>.None,
+        }
+    } catch {
+        std.json.Bad { .. } => Option<str>.None,
+    }
+    if err_msg is .Some(msg) {
+        fail Error.Bad { detail: "MCP error: $msg" }
+    }
+    try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let result = std.json.Cursor.field(c, "result")?
+        let content = std.json.Cursor.field(result, "content")?
+        let out = ""
+        let it = content
+        loop {
+            let step = std.json.Cursor.next_elem(mut it)?
+            let .Some(e) = step else { break }
+            if std.json.Cursor.opt_str(e, "type")? is .Some(k) && k == "text" {
+                if std.json.Cursor.opt_str(e, "text")? is .Some(t) { out.push(t) }
+            }
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => fail Error.Bad { detail: "malformed MCP response" },
+    }
+}
+
+fn mcp_call_text(url: str, tool: str, args_json: str, headers: Vec<str>) -> str needs { http.Client } fails { Error } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":${quote(tool)},\"arguments\":${args_json}}}"
+    let req0 = http.ClientRequest.post(url).with_json_body(body).with_timeout(timeout())
+    let req1 = header(req0, "Accept", "application/json, text/event-stream")?
+    let req = with_headers(req1, headers)?
+    let resp = send(req)?
+    if resp.status != 200 {
+        fail Error.Http { status: resp.status, body: snippet(resp.body.view_of()) }
+    }
+    let text = std.bytes.to_str(resp.body) ?? ""
+    let json = extract_rpc_json(text)
+    if json.is_empty() { fail Error.Bad { detail: "empty response from $url" } }
+    parse_rpc_result_text(json)?
+}
+
+pub fn parse_parallel_text(text: str) -> Vec<Result> fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let results = std.json.Cursor.field(c, "results")?
+        let out: Vec<Result> = []
+        let it = results
+        loop {
+            let step = std.json.Cursor.next_elem(mut it)?
+            let .Some(e) = step else { break }
+            let title = std.json.Cursor.opt_str(e, "title")? ?? ""
+            let url = std.json.Cursor.opt_str(e, "url")? ?? ""
+            let snippet = ""
+            match std.json.Cursor.opt_field(e, "excerpts")? {
+                .Some(list) => {
+                    let lit = list
+                    loop {
+                        let s = std.json.Cursor.next_elem(mut lit)?
+                        let .Some(x) = s else { break }
+                        let t = std.json.Cursor.as_str(x)?
+                        if !t.is_empty() {
+                            if !snippet.is_empty() { snippet.push(" ") }
+                            snippet.push(t)
+                            if snippet.len() >= 500 { break }
+                        }
+                    }
+                },
+                .None => {},
+            }
+            if !url.is_empty() {
+                out.push(Result { title: title, url: url, snippet: clip_snippet(snippet, 500) })
+            }
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => fail Error.Bad { detail: "malformed Parallel search results" },
+    }
+}
+
+fn parallel(q: str, n: u64) -> Vec<Result> needs { http.Client } fails { Error } {
+    let args = "{\"objective\":${quote(q)},\"search_queries\":[${quote(q)}]}"
+    let text = mcp_call_text("https://mcp.parallel.ai/mcp", "web_search", args, [])?
+    let results = parse_parallel_text(text)?
+    let out: Vec<Result> = []
+    for i in 0..results.len() {
+        if i >= n { break }
+        out.push(results[i].clone())
+    }
+    out
+}
+
+pub fn parse_exa_text(text: str) -> Vec<Result> {
+    let out: Vec<Result> = []
+    let title = ""
+    let url = ""
+    let snippet = ""
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("Title:") {
+            if !url.is_empty() {
+                out.push(Result { title: title.clone(), url: url.clone(), snippet: clip_snippet(snippet, 500) })
+            }
+            title = line[6..].trim().clone()
+            url = ""
+            snippet = ""
+        } else if line.starts_with("URL:") {
+            url = line[4..].trim().clone()
+        } else if line.starts_with("Published:") || line.starts_with("Author:") || line.starts_with("Highlights:") || line.starts_with("Text:") || line == "..." || line.is_empty() {
+            continue
+        } else if !url.is_empty() {
+            if !snippet.is_empty() { snippet.push(" ") }
+            snippet.push(line)
+        }
+    }
+    if !url.is_empty() {
+        out.push(Result { title: title.clone(), url: url.clone(), snippet: clip_snippet(snippet, 500) })
+    }
+    out
+}
+
+fn exa_mcp(q: str, n: u64) -> Vec<Result> needs { http.Client } fails { Error } {
+    let args = "{\"query\":${quote(q)},\"numResults\":$n}"
+    let text = mcp_call_text("https://mcp.exa.ai/mcp", "web_search_exa", args, [])?
+    let results = parse_exa_text(text)
+    let out: Vec<Result> = []
+    for i in 0..results.len() {
+        if i >= n { break }
+        out.push(results[i].clone())
+    }
+    out
+}
+
+pub fn parse_wikipedia(body: [u8]) -> Vec<Result> fails { Error } {
+    try {
+        let c = std.json.Cursor.new(body)
+        let query = std.json.Cursor.field(c, "query")?
+        let search = std.json.Cursor.field(query, "search")?
+        let out: Vec<Result> = []
+        let it = search
+        loop {
+            let step = std.json.Cursor.next_elem(mut it)?
+            let .Some(e) = step else { break }
+            let title = std.json.Cursor.opt_str(e, "title")? ?? ""
+            let snip_html = std.json.Cursor.opt_str(e, "snippet")? ?? ""
+            let slug = title.replace(" ", "_")
+            let url = "https://en.wikipedia.org/wiki/${url_encode(slug)}"
+            out.push(Result { title: title, url: url, snippet: strip_tags(snip_html) })
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => fail Error.Bad { detail: "malformed Wikipedia search JSON" },
+    }
+}
+
+fn wikipedia(q: str, n: u64) -> Vec<Result> needs { http.Client } fails { Error } {
+    let url = "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&utf8=1&srlimit=$n&srsearch=${url_encode(q)}"
+    let text = get_text(url, ["User-Agent: freeblood/0.1 (AI agent harness)"])?
+    let bytes = std.bytes.of_str(text)
+    parse_wikipedia(bytes.view_of())?
+}
+
+fn find_tag_start(s: str, at: u64) -> i64 {
+    if at == 0 { return -1i64 }
+    let i = at
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == 60 { return i.to_i64() }
+    }
+    -1i64
+}
+
+fn ddg_url(href: str) -> str {
+    let h = href.trim()
+    if h.contains("uddg=") {
+        let at = h.find("uddg=") catch { std.NotFound { .. } => h.len() }
+        let rest: view str = h[at + 5..]
+        let amp = rest.find("&") catch { std.NotFound { .. } => rest.len() }
+        return percent_decode(rest[0..amp])
+    }
+    if h.starts_with("//") { return "https:${h}" }
+    h.clone()
+}
+
+pub fn parse_ddg_html(html: str, n: u64) -> Vec<Result> {
+    let out: Vec<Result> = []
+    let pos: u64 = 0
+    loop {
+        let idx = find_ci(html, "class=\"result__a\"", pos)
+        if idx < 0 { break }
+        let at = idx.to_u64()
+        let a_start = find_tag_start(html, at)
+        let a_end = find_byte(html, '>', at)
+        if a_start < 0 || a_end < 0 { break }
+        let a_u = a_start.to_u64()
+        let end_u = a_end.to_u64()
+        let tag: view str = html[a_u..end_u]
+        let href = attr_value(tag, "href")
+        let title_end = find_ci(html, "</a>", end_u)
+        let title = if title_end < 0 { "" } else { strip_tags(html[end_u + 1..title_end.to_u64()]) }
+        let url = ddg_url(href)
+        let snippet = ""
+        let sn = find_ci(html, "result__snippet", end_u)
+        if sn >= 0 && sn.to_u64() < end_u + 4000 {
+            let sgt = find_byte(html, '>', sn.to_u64())
+            if sgt >= 0 {
+                let send_i = find_ci(html, "</a>", sgt.to_u64())
+                if send_i >= 0 {
+                    snippet = strip_tags(html[sgt.to_u64() + 1..send_i.to_u64()])
+                }
+            }
+        }
+        if !url.is_empty() {
+            out.push(Result { title: title, url: url, snippet: clip_snippet(snippet, 500) })
+        }
+        if out.len() >= n { break }
+        pos = if title_end >= 0 { title_end.to_u64() + 4 } else { end_u + 1 }
+    }
+    out
+}
+
+fn duckduckgo(q: str, n: u64) -> Vec<Result> needs { http.Client } fails { Error } {
+    let url = "https://html.duckduckgo.com/html/?q=${url_encode(q)}"
+    let html = get_text(url, ["User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"])?
+    let results = parse_ddg_html(html, n)
+    if results.len() == 0 {
+        fail Error.Bad { detail: "DuckDuckGo returned no parseable results (anti-bot challenge?)" }
+    }
+    results
+}
+
+// ---- tests --------------------------------------------------------------------------------------- //
+
+test "url_encode and resolve_url" {
+    assert url_encode("blood lang") == "blood%20lang"
+    assert url_encode("a/b?c=1&d") == "a%2Fb%3Fc%3D1%26d"
+    assert resolve_url("https://x.test/a/b", "/c") == "https://x.test/c"
+    assert resolve_url("https://x.test/a/b", "d") == "https://x.test/a/d"
+    assert resolve_url("https://x.test/a/b", "//y.test/z") == "https://y.test/z"
+    assert resolve_url("https://x.test/a/b", "https://z.test/") == "https://z.test/"
+}
+
+test "html_to_text drops scripts and styles, keeps headings, links, lists and entities" {
+    let html = "<html><head><title>Test &amp; Page</title><style>p{color:red}</style><script>alert('x')</script></head><body><h1>Hello heading</h1><p>Some <b>bold</b> text &amp; more.</p><ul><li>one</li><li>two</li></ul><p><a href=\"https://example.com/x\">a link</a> here</p><br>line two</body></html>"
+    let text = html_to_text(html)
+    assert text.starts_with("# Test & Page")
+    assert text.contains("# Hello heading")
+    assert text.contains("Some bold text & more.")
+    assert text.contains("- one")
+    assert text.contains("- two")
+    assert text.contains("[a link](https://example.com/x)")
+    assert text.contains("line two")
+    assert !text.contains("alert")
+    assert !text.contains("color:red")
+}
+
+test "parse_tavily reads results" {
+    let body = b"{\"results\":[{\"title\":\"T1\",\"url\":\"https://a.test\",\"content\":\"S1\"},{\"title\":\"T2\",\"url\":\"https://b.test\",\"content\":\"S2\"}]}"
+    let r = parse_tavily(body)?
+    assert r.len() == 2
+    assert r[0].title == "T1" && r[0].url == "https://a.test" && r[0].snippet == "S1"
+    assert r[1].url == "https://b.test"
+}
+
+test "parse_parallel_text reads excerpts" {
+    let text = "{\"results\":[{\"url\":\"https://a.test\",\"title\":\"A\",\"excerpts\":[\"first bit\",\"second bit\"]}]}"
+    let r = parse_parallel_text(text)?
+    assert r.len() == 1
+    assert r[0].title == "A" && r[0].url == "https://a.test"
+    assert r[0].snippet == "first bit second bit"
+}
+
+test "parse_exa_text reads Title/URL/Highlights blocks" {
+    let text = "Title: One\nURL: https://one.test\nPublished: N/A\nHighlights:\nfirst highlight\n\n...\n\nTitle: Two\nURL: https://two.test\nHighlights:\nsecond highlight"
+    let r = parse_exa_text(text)
+    assert r.len() == 2
+    assert r[0].title == "One" && r[0].url == "https://one.test" && r[0].snippet == "first highlight"
+    assert r[1].title == "Two" && r[1].url == "https://two.test" && r[1].snippet == "second highlight"
+}
+
+test "parse_wikipedia reads titles and strips snippet tags" {
+    let body = b"{\"query\":{\"search\":[{\"title\":\"Blood (lang)\",\"snippet\":\"a <span class=\\\"searchmatch\\\">blood</span> lang &amp; more\"}]}}"
+    let r = parse_wikipedia(body)?
+    assert r.len() == 1
+    assert r[0].title == "Blood (lang)"
+    assert r[0].url == "https://en.wikipedia.org/wiki/Blood_%28lang%29"
+    assert r[0].snippet == "a blood lang & more"
+}
+
+test "parse_ddg_html reads result links and snippets" {
+    let html = "<div class=\"result\"><a rel=\"nofollow\" class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1&rut=x\">Example <b>Title</b></a><a class=\"result__snippet\">A short snippet</a></div>"
+    let r = parse_ddg_html(html, 5)
+    assert r.len() == 1
+    assert r[0].title == "Example Title"
+    assert r[0].url == "https://example.com/a?b=1"
+    assert r[0].snippet == "A short snippet"
+}
+
+test "provider_order prefers keyed tiers then keyless providers" {
+    let cfg = freehand.config.Config { tavily_api_key: "k", searx_url: "http://searx.test", ..freehand.config.Config {} }
+    let order = provider_order(cfg)
+    assert order[0] == "tavily"
+    assert order[1] == "searxng"
+    assert order[2] == "parallel"
+    assert order[order.len() - 1] == "duckduckgo"
+    let forced = freehand.config.Config { web_provider: "wikipedia", ..freehand.config.Config {} }
+    assert provider_order(forced) == ["wikipedia"]
+}

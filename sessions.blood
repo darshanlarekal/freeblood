@@ -1,0 +1,141 @@
+namespace freehand.sessions
+
+/// One past session on disk, for `/resume`.
+pub struct Session {
+    pub dir: str,
+    pub id: str,
+    pub title: str,
+    pub model: str,
+    pub when: str,
+    pub messages: u64,
+    pub updated: i64,
+}
+
+/// `text` as one clipped line for the session list.
+fn clip_title(text: str, max_chars: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        for ch in t.chars() {
+            if n >= max_chars { return "${out}…" }
+            std.text.push_char(mut out, ch)
+            n += 1
+        }
+        return out
+    }
+    out
+}
+
+fn ago(updated: i64, now: i64) -> str {
+    if updated <= 0 { return "?" }
+    let secs = if now > updated { (now - updated) / 1_000_000_000 } else { 0 }
+    if secs < 60 {
+        "just now"
+    } else if secs < 3600 {
+        "${secs / 60}m ago"
+    } else if secs < 86400 {
+        "${secs / 3600}h ago"
+    } else {
+        "${secs / 86400}d ago"
+    }
+}
+
+/// Reads a text file, or `None` when it is missing or not UTF-8.
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option<str>.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+        std.Malformed { .. } => Option<str>.None,
+    }
+}
+
+/// A file's modification time in ns, or 0 when it cannot be read.
+fn mtime_ns(path: str) -> i64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0i64 }
+}
+
+/// The transcript of a session, or `[]` when it is missing or unreadable.
+pub fn transcript(dir: str) -> Vec<freehand.wire.Msg> needs { std.sys.Fs } {
+    let path = "$dir/transcript.json"
+    let raw = read_text_opt(path) ?? ""
+    if raw.is_empty() { return [] }
+    std.json.decode<Vec<freehand.wire.Msg>>(raw) catch { std.json.Bad { .. } => [] }
+}
+
+/// Every session under `$FHB_HOME/sessions`, newest first.
+pub fn list() -> Vec<Session> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let root = "${freehand.home_root()}/sessions"
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => [] }
+    let now = std.time.wall_ns()
+    let out: Vec<Session> = []
+    for e in entries {
+        if e.kind is .Dir {
+            let dir = "$root/${e.name}"
+            let msgs = transcript(dir)
+            let title = ""
+            for m in msgs {
+                if m.role == "user" && title.is_empty() {
+                    if m.content is .Some(t) {
+                        let s = t.trim()
+                        if !s.is_empty() && !s.starts_with("[harness]") && !s.starts_with("[turn") {
+                            title = clip_title(s, 80)
+                        }
+                    }
+                }
+            }
+            if title.is_empty() {
+                let task = read_text_opt("$dir/task.md") ?? ""
+                title = clip_title(task, 80)
+            }
+            // Directories with no conversation (no user message and no task.md) are skipped.
+            if title.is_empty() { continue }
+            let cfg = freehand.config.load("$dir/config.json") catch {
+                std.sys.IoError { .. } => freehand.config.Config {},
+                std.Malformed { .. } => freehand.config.Config {},
+                std.json.Bad { .. } => freehand.config.Config {},
+            }
+            let updated: i64 = mtime_ns(dir)
+            out.push(Session {
+                dir: dir.clone(),
+                id: e.name.clone(),
+                title: title,
+                model: cfg.model.clone(),
+                when: ago(updated, now),
+                messages: msgs.len(),
+                updated: updated,
+            })
+        }
+    }
+    out.sort_by(|a: Session, b: Session| -> std.Ordering {
+        if a.updated > b.updated {
+            std.Ordering.Less
+        } else if a.updated < b.updated {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    out
+}
+
+/// The session whose id, directory, title or model matches `query`, newest first.
+pub fn find(items: Vec<Session>, query: str) -> Option<Session> {
+    let q = query.trim()
+    for s in items {
+        if s.id == q || s.dir == q || s.id.starts_with(q) { return Option<Session>.Some(s.clone()) }
+    }
+    for s in items {
+        if s.title.contains(q) || s.model == q { return Option<Session>.Some(s.clone()) }
+    }
+    Option<Session>.None
+}
+
+test "clip_title keeps one clipped line" {
+    assert clip_title("  first line\nsecond", 80) == "first line"
+    assert clip_title("\n\n  hello", 80) == "hello"
+    let long = "abcdefghij"
+    assert clip_title(long, 4) == "abcd…"
+}

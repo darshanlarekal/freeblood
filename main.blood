@@ -1,0 +1,613 @@
+namespace freehand
+
+/// `fhb`: the FreeHand harness in Blood. One bash tool, a ~200-word prompt, a context the model
+/// edits itself, and a meter. `fhb "task"` runs headless: activity on stderr, the final summary on
+/// stdout. `-c` continues the last session. Providers: openai, opencode-go, anthropic, ...
+@derive(cli.Command)
+pub struct Cli {
+    @cli.Command(positional: true, help: "the task; with no words, the prompt is read from stdin")
+    prompt: Vec<str> = [],
+    @cli.Command(short: "m", last_wins: true, value_name: "NAME", help: "model name (required on a new session)")
+    model: Option<str>,
+    @cli.Command(last_wins: true, value_name: "NAME", help: "service preset: openai-chat, opencode-go, opencode, opencode-go-anthropic, opencode-anthropic, anthropic, openrouter, deepseek, xai, groq, together, mistral, gemini, ollama, lmstudio, vllm")
+    provider: Option<str>,
+    @cli.Command(last_wins: true, value_name: "STYLE", help: "wire protocol: chat (OpenAI-compatible) or anthropic (Messages)")
+    api_style: Option<str>,
+    @cli.Command(last_wins: true, value_name: "URL", help: "API base URL (overrides the provider preset)")
+    api_base: Option<str>,
+    @cli.Command(last_wins: true, value_name: "VAR", help: "environment variable holding the API key")
+    api_key_env: Option<str>,
+    @cli.Command(last_wins: true, value_name: "KEY", help: "the API key itself (or pass it on stdin to 'fhb login')")
+    api_key: Option<str>,
+    @cli.Command(last_wins: true, value_name: "MODE", help: "how the key travels: auto, bearer or x-api-key")
+    auth: Option<str>,
+    @cli.Command(value_name: "HEADER", help: "extra request header as 'Name: Value' (repeatable)")
+    header: Vec<str> = [],
+    @cli.Command(last_wins: true, value_name: "N", help: "max output tokens for anthropic-style APIs (default 8192)")
+    max_tokens: Option<u64>,
+    @cli.Command(last_wins: true, value_name: "DIR", help: "working directory for bash (default .)")
+    workdir: Option<str>,
+    @cli.Command(last_wins: true, value_name: "DIR", help: "session directory (default: a new one under ~/.fhb/sessions)")
+    session: Option<str>,
+    @cli.Command(short: "c", help: "continue the last session instead of starting a new one")
+    cont: bool,
+    @cli.Command(last_wins: true, value_name: "N", help: "maximum loop turns (default 1000)")
+    max_turns: Option<u64>,
+    @cli.Command(last_wins: true, value_name: "S", help: "default seconds before a bash command is killed (default 120)")
+    bash_timeout_s: Option<u64>,
+    @cli.Command(last_wins: true, value_name: "N", help: "characters of a tool result shown to the model (default 40000)")
+    tool_output_max_chars: Option<u64>,
+    @cli.Command(help: "hide the model's thinking blocks in the TUI")
+    hide_thinking: bool,
+    @cli.Command(last_wins: true, value_name: "LEVEL", help: "reasoning effort when thinking is on: low, medium, high, max (default high)")
+    reasoning_effort: Option<str>,
+    @cli.Command(last_wins: true, value_name: "LIST", help: "comma-separated enabled plugins: prompt, bash, edit, skills, mcp, web, meter")
+    plugins: Option<str>,
+    @cli.Command(help: "list the models the provider offers, then exit")
+    list_models: bool,
+}
+
+/// Prints `message` with the program's name and returns the stopped-run exit code.
+fn fail_line(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("fhb: $message")
+    2
+}
+
+/// The config root: `$FHB_HOME` else `~/.fhb`.
+pub fn home_root() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.sys.Env.var("FHB_HOME") ?? "$home/.fhb"
+}
+
+/// The global config every run starts from (`fhb login` writes the API key here).
+pub fn global_config_path() -> str needs { std.sys.Env } {
+    "${home_root()}/config.json"
+}
+
+/// Loads the global config, or defaults when there is none.
+pub fn load_global() -> freehand.config.Config needs { std.sys.Env, std.sys.Fs } fails { freehand.agent.Stop } {
+    let path = global_config_path()
+    freehand.config.load(path) catch {
+        std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot read $path" },
+        std.Malformed { .. } => fail freehand.agent.Stop { message: "$path is not valid UTF-8" },
+        std.json.Bad { .. } => fail freehand.agent.Stop { message: "$path is not valid JSON" },
+    }
+}
+
+/// Resolves the session directory: `--session`, else `-c` picks up the last one, else a new one.
+fn session_dir(args: Cli) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { freehand.agent.Stop } {
+    let root = home_root()
+    let dir: str = if args.session is .Some(given) {
+        given.clone()
+    } else if args.cont {
+        let last = std.sys.Fs.read_text("$root/last-session") catch {
+            _ => fail freehand.agent.Stop { message: "no earlier session to continue; pass --session or drop -c" },
+        }
+        last.trim()
+    } else {
+        "$root/sessions/s${std.sys.Clock.now()}"
+    }
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot create the session directory $dir" },
+    }
+    std.sys.Fs.make_dir_all(root) catch {
+        std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot create $root" },
+    }
+    std.sys.write_text("$root/last-session", dir) catch {
+        std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot record the session in $root/last-session" },
+    }
+    dir
+}
+
+/// Reads everything stdin holds, up to EOF.
+pub fn read_stdin() -> str needs { std.sys.Stdio } fails { freehand.agent.Stop } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf) catch {
+            std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot read from stdin" },
+        }
+        if n == 0 { break }
+    }
+    std.bytes.Bytes.to_str(buf) catch {
+        std.Malformed { .. } => fail freehand.agent.Stop { message: "stdin is not valid UTF-8" },
+    }
+}
+
+/// Reads an API key: one unechoed line when stdin is a terminal, or all of stdin when piped
+/// (`echo oc_sk_... | fhb login`). Reading to EOF on a terminal would wait for Ctrl-D, so the
+/// interactive path uses the line reader.
+pub fn read_key() -> str needs { std.sys.Stdio, std.sys.Tty } fails { freehand.agent.Stop } {
+    let typed: Option<str> = try {
+        let bytes = std.sys.Tty.prompt_no_echo("fhb: paste the API key: ", 4096)?
+        Option<str>.Some(std.bytes.Bytes.to_str(bytes) ?? "")
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+    }
+    match typed {
+        .Some(key) => key.trim(),
+        .None => read_stdin()?.trim(),
+    }
+}
+
+/// Reads the task: the joined positional words, or stdin when there are none.
+pub fn read_task(args: Cli) -> str needs { std.sys.Stdio } fails { freehand.agent.Stop } {
+    if args.prompt.len() > 0 {
+        std.text.join(args.prompt, " ")
+    } else {
+        read_stdin()?
+    }
+}
+
+/// Applies `--provider` (its preset fills protocol, base URL and key env), then every flag that
+/// overrides one field. A new session starts from the default preset.
+pub fn resolve_config(move cfg: freehand.config.Config, args: Cli, fresh: bool) -> freehand.config.Config fails { freehand.agent.Stop } {
+    let preset_name: str = if args.provider is .Some(name) {
+        name.clone()
+    } else if fresh && cfg.provider == "openai-chat" && cfg.api_base == "https://api.openai.com/v1" && cfg.model.is_empty() {
+        "openai-chat"
+    } else {
+        ""
+    }
+    if preset_name.len() > 0 {
+        match freehand.presets.lookup(preset_name) {
+            .Some(p) => {
+                cfg.provider = p.name.clone()
+                cfg.api_style = p.api_style.clone()
+                cfg.api_base = p.api_base.clone()
+                cfg.api_key_env = p.api_key_env.clone()
+                cfg.models_base = p.models_base.clone()
+            },
+            .None => fail freehand.agent.Stop { message: "unknown provider '$preset_name'; known providers: ${freehand.presets.names()}" },
+        }
+    }
+    if args.api_style is .Some(style) {
+        if style != "chat" && style != "anthropic" {
+            fail freehand.agent.Stop { message: "--api-style must be chat or anthropic, got '$style'" }
+        }
+        cfg.api_style = style.clone()
+    }
+    if args.api_base is .Some(u) {
+        cfg.api_base = u.clone()
+        cfg.models_base = ""
+    }
+    if args.api_key_env is .Some(v) { cfg.api_key_env = v.clone() }
+    if args.auth is .Some(a) {
+        if a != "auto" && a != "bearer" && a != "x-api-key" {
+            fail freehand.agent.Stop { message: "--auth must be auto, bearer or x-api-key, got '$a'" }
+        }
+        cfg.auth = a.clone()
+    }
+    if args.model is .Some(m) { cfg.model = m.clone() }
+    if args.workdir is .Some(d) { cfg.workdir = d.clone() }
+    if args.max_turns is .Some(n) { cfg.max_turns = n }
+    if args.bash_timeout_s is .Some(s) { cfg.bash_timeout_s = s }
+    if args.tool_output_max_chars is .Some(n) { cfg.tool_output_max_chars = n }
+    if args.max_tokens is .Some(n) { cfg.max_tokens = n }
+    if args.hide_thinking { cfg.show_thinking = false }
+    if args.reasoning_effort is .Some(e) {
+        let lvl = e.trim()
+        if lvl != "low" && lvl != "medium" && lvl != "high" && lvl != "max" {
+            fail freehand.agent.Stop { message: "--reasoning-effort must be low, medium, high or max, got '$lvl'" }
+        }
+        cfg.reasoning_effort = lvl.clone()
+    }
+    if args.plugins is .Some(list) { cfg.plugins = freehand.plugins.from_csv(list) }
+    for h in args.header { cfg.headers.push(h.clone()) }
+    cfg
+}
+
+/// The API key: the stored one (`fhb login` / `--api-key`) wins, else the configured env var;
+/// an empty variable name means "no key" (local servers).
+pub fn api_key(cfg: freehand.config.Config) -> Option<str> needs { std.sys.Env } {
+    if !cfg.api_key.is_empty() {
+        Option<str>.Some(cfg.api_key.clone())
+    } else if cfg.api_key_env.is_empty() {
+        Option<str>.None
+    } else {
+        std.sys.Env.var(cfg.api_key_env)
+    }
+}
+
+/// A default model worth starting from, when the provider's list has one.
+pub fn pick_default(move models: Vec<str>) -> str {
+    for want in ["deepseek-v4.1-flash", "deepseek-v4-pro", "kimi-k3", "glm-5.4", "glm-5.3", "minimax-m4", "qwen4-max", "claude-haiku-5-5", "gpt-6-luna"] {
+        if models.contains(want.clone()) { return want.clone() }
+    }
+    if models.len() > 0 { return models[0].clone() }
+    ""
+}
+
+/// `fhb login [--provider P] [--model M] [--api-key KEY]`: stores the provider and its API key in
+/// the global config, so later runs need no flags or exported variables. The key comes from
+/// `--api-key`, else stdin, else the one already stored (so `fhb login --model NAME` switches
+/// models without re-entering it). Login then fetches the provider's model list: a given `--model`
+/// is checked against it, and without one a default is picked from it.
+fn login_cmd(args: Cli) -> u8
+    needs {
+        http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty,
+    }
+    fails { freehand.agent.Stop }
+{
+    let root = home_root()
+    std.sys.Fs.make_dir_all(root) catch {
+        std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot create $root" },
+    }
+    let path = global_config_path()
+    let loaded = load_global()?
+    // The same flag handling as a run: --provider fills the preset, --api-base and friends override.
+    let cfg = resolve_config(move loaded, args, false)?
+    if args.api_key is .Some(k) {
+        cfg.api_key = k.clone()
+    } else if cfg.api_key.is_empty() {
+        cfg.api_key = read_key()?
+    }
+    if cfg.api_key.is_empty() {
+        fail freehand.agent.Stop { message: "login needs --api-key, the key piped to stdin, or a key saved by an earlier login" }
+    }
+
+    // Ask the service what it serves, with the fresh key.
+    let fetch = fetch_config(cfg)
+    let fault: str = ""
+    let models: Vec<str> = provide { http.ClientFetch(fetch) } {
+        try {
+            freehand.provider.list_models(cfg, Option<str>.Some(cfg.api_key.clone()))?
+        } catch {
+            e => { fault = freehand.provider.explain(e); [] },
+        }
+    }
+    if fault.len() > 0 {
+        std.sys.Stdio.eprintln("fhb: could not fetch the model list: $fault")
+    }
+    if models.len() > 0 {
+        if args.model is .Some(given) {
+            if !models.contains(given.clone()) {
+                std.sys.Stdio.eprintln("fhb: note: '$given' is not in the provider's list of ${models.len()} models; run 'fhb --list-models' to see them")
+            }
+        } else {
+            let count = models.len()
+            cfg.model = pick_default(move models)
+            std.sys.Stdio.eprintln("fhb: $count models available; defaulting to ${cfg.model} (switch any time with 'fhb login --model NAME')")
+        }
+    }
+
+    freehand.config.save(path, cfg) catch {
+        std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot write $path" },
+    }
+    if cfg.model.is_empty() {
+        std.sys.Stdio.eprintln("fhb: logged in to ${cfg.provider}; no model set yet, run 'fhb login --model NAME'")
+    } else {
+        std.sys.Stdio.eprintln("fhb: logged in to ${cfg.provider} (model ${cfg.model}); key saved to $path")
+    }
+    0
+}
+
+/// Transport policy for this config: local `http://` bases opt into cleartext and private IPs.
+pub fn fetch_config(cfg: freehand.config.Config) -> http.ClientFetchConfig {
+    let local = cfg.api_base.starts_with("http://")
+    http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
+}
+
+/// Whether stdin is a terminal (character device): interactive mode when true.
+fn stdin_is_tty() -> bool needs { std.sys.Fs } {
+    match std.sys.Stdio.stdin_stat() {
+        .Some(st) => (st.mode & 0xF000) == 0x2000,
+        .None => false,
+    }
+}
+
+/// Writes one line to stdout, stopping with a message on failure.
+fn say(text: str) -> u8 needs { std.sys.Stdio } fails { freehand.agent.Stop } {
+    std.sys.Stdio.write_out("$text\n") catch {
+        std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot write to stdout" },
+    }
+    0
+}
+
+/// `fhb mcp list | tools <server> | call <server> <tool> [json]`: talks to an MCP server from the
+/// global config's `mcp_servers` (stdio command or HTTP url).
+fn mcp_cmd(args: Cli) -> u8
+    needs {
+        http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
+    }
+    fails { freehand.agent.Stop }
+{
+    let global = load_global()?
+    let sub: str = if args.prompt.len() >= 2 { args.prompt[1].clone() } else { "list" }
+    let fetch = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.ClientFetch(fetch) } {
+        if sub == "list" {
+            if global.mcp_servers.len() == 0 {
+                return say("no MCP servers configured; add \"mcp_servers\" to ${global_config_path()}")?
+            }
+            for s in global.mcp_servers {
+                let _ = say("${s.name}\t${freehand.mcp.describe(s)}")?
+            }
+            return 0
+        }
+        if sub == "tools" {
+            if args.prompt.len() < 3 { fail freehand.agent.Stop { message: "usage: fhb mcp tools <server>" } }
+            let name = args.prompt[2].clone()
+            let spec = match freehand.mcp.find(global, name) {
+                .Some(s) => s,
+                .None => fail freehand.agent.Stop { message: "unknown MCP server '$name'; run 'fhb mcp list'" },
+            }
+            let tools = match freehand.mcp.list_tools(spec, 120_000_000_000) {
+                .Ok(t) => t,
+                .Err(e) => fail freehand.agent.Stop { message: e.message },
+            }
+            for t in tools {
+                let _ = say("${t.name}: ${t.description}")?
+            }
+            return 0
+        }
+        if sub == "call" {
+            if args.prompt.len() < 4 { fail freehand.agent.Stop { message: "usage: fhb mcp call <server> <tool> '<json arguments>'" } }
+            let name = args.prompt[2].clone()
+            let tool = args.prompt[3].clone()
+            let arg_text: str = if args.prompt.len() >= 5 { args.prompt[4].clone() } else { "{}" }
+            let spec = match freehand.mcp.find(global, name) {
+                .Some(s) => s,
+                .None => fail freehand.agent.Stop { message: "unknown MCP server '$name'; run 'fhb mcp list'" },
+            }
+            let text = match freehand.mcp.call_tool(spec, tool, arg_text, 120_000_000_000) {
+                .Ok(t) => t,
+                .Err(e) => fail freehand.agent.Stop { message: e.message },
+            }
+            return say(text)?
+        }
+        fail freehand.agent.Stop { message: "usage: fhb mcp list | tools <server> | call <server> <tool> [json]" }
+    }
+}
+
+/// `fhb skills`: lists the skills found in the global and project directories.
+fn skills_cmd(args: Cli) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { freehand.agent.Stop } {
+    let cfg = load_global()?
+    if args.workdir is .Some(wd) { cfg.workdir = wd.clone() }
+    say(freehand.context.skills_text(cfg))?
+}
+
+/// `fhb web search <query...> | fhb web fetch <url>`: exercises the web tools from the CLI.
+fn web_cmd(args: Cli) -> u8
+    needs {
+        http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Env, std.sys.Fs, std.sys.Stdio,
+    }
+    fails { freehand.agent.Stop }
+{
+    if args.prompt.len() < 3 {
+        fail freehand.agent.Stop { message: "usage: fhb web search <query...> | fhb web fetch <url>" }
+    }
+    let sub = args.prompt[1].clone()
+    let rest: Vec<str> = []
+    for i in 2..args.prompt.len() { rest.push(args.prompt[i].clone()) }
+    let target = std.text.join(rest, " ")
+    let global = load_global()?
+    let cfg = resolve_config(move global, args, true)?
+    let cfg = freehand.web.prepare(cfg)
+    let fetch = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.ClientFetch(fetch), http.tls.Live } {
+        if sub == "search" {
+            let results = freehand.web.search(cfg, target, cfg.web_max_results) catch {
+                e => fail freehand.agent.Stop { message: freehand.web.explain(e) },
+            }
+            say(freehand.web.format_results(target, results))?
+        } else if sub == "fetch" {
+            let page = freehand.web.fetch(cfg, target) catch {
+                e => fail freehand.agent.Stop { message: freehand.web.explain(e) },
+            }
+            say(freehand.web.format_fetched(page))?
+        } else {
+            fail freehand.agent.Stop { message: "unknown web command '$sub'; use: fhb web search <query...> | fhb web fetch <url>" }
+        }
+    }
+}
+
+/// `fhb --list-models`: prints one model id per line from the provider's `/models`.
+fn list_models_cmd(args: Cli) -> u8
+    needs {
+        http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Env, std.sys.Fs, std.sys.Stdio,
+    }
+    fails { freehand.agent.Stop }
+{
+    let global = load_global()?
+    let cfg = resolve_config(move global, args, true)?
+    cfg.session_id = "ses_${std.text.fmt_hex_u64(std.sys.Clock.now(), 16)}"
+    let key = api_key(cfg)
+    let fetch = fetch_config(cfg)
+    provide { http.ClientFetch(fetch) } {
+        let models = freehand.provider.list_models(cfg, key) catch {
+            e => fail freehand.agent.Stop { message: freehand.provider.explain(e) },
+        }
+        for id in models {
+            std.sys.Stdio.write_out("$id\n") catch {
+                std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot write to stdout" },
+            }
+        }
+        0
+    }
+}
+
+fn run(args: Cli) -> u8
+    needs {
+        http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.tasks.Tasks,
+        terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+    }
+    fails { freehand.agent.Stop }
+{
+    if args.list_models { return list_models_cmd(args)? }
+    if args.prompt.len() == 1 && args.prompt[0] == "login" { return login_cmd(args)? }
+    if args.prompt.len() >= 1 && args.prompt[0] == "mcp" { return mcp_cmd(args)? }
+    if args.prompt.len() == 1 && args.prompt[0] == "skills" { return skills_cmd(args)? }
+    if args.prompt.len() >= 1 && args.prompt[0] == "web" { return web_cmd(args)? }
+    let session = session_dir(args)?
+    let config_path = "$session/config.json"
+    let fresh = !(std.sys.Fs.exists(config_path) catch { std.sys.IoError { .. } => false })
+    // A session keeps its own config; a new one starts from the global config (`fhb login`).
+    let global = load_global()?
+    let loaded = if fresh {
+        global.clone()
+    } else {
+        freehand.config.load(config_path) catch {
+            std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot read $config_path" },
+            std.Malformed { .. } => fail freehand.agent.Stop { message: "$config_path is not valid UTF-8" },
+            std.json.Bad { .. } => fail freehand.agent.Stop { message: "$config_path is not valid JSON" },
+        }
+    }
+    let cfg = resolve_config(move loaded, args, fresh)?
+    if args.api_key is .Some(k) { cfg.api_key = k.clone() }
+    let argv = std.os.args()
+    if argv.len() > 0 { cfg.self_cmd = argv[0].clone() }
+    cfg.context_extra = freehand.context.build(cfg)
+    // A key stored globally still applies to an existing session, which never stores one itself.
+    if cfg.api_key.is_empty() && !global.api_key.is_empty() {
+        cfg.api_key = global.api_key.clone()
+    }
+    cfg = freehand.web.prepare(cfg)
+    if cfg.session_id.is_empty() {
+        cfg.session_id = "ses_${std.text.fmt_hex_u64(std.sys.Clock.now(), 16)}"
+    }
+    freehand.config.save(config_path, freehand.config.without_secret(cfg)) catch {
+        std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot write $config_path" },
+    }
+    // No prompt on a terminal: interactive session (slash commands work even before a model is set).
+    if args.prompt.len() == 0 && stdin_is_tty() {
+        return freehand.screen.run_tui(args, session, cfg, global)?
+    }
+    if cfg.model.is_empty() {
+        fail freehand.agent.Stop { message: "no model: pass --model, run 'fhb login --model NAME', or set model in $config_path" }
+    }
+    let task = read_task(args)?
+    let key = api_key(cfg)
+    let fetch = fetch_config(cfg)
+    let reporter = freehand.events.headless(true)
+    let outcome: std.Result<str, freehand.agent.Stop> = provide { http.ClientFetch(fetch), http.tls.Live } {
+        try freehand.agent.run(cfg, key, session, task, reporter)
+    }
+    freehand.events.Reporter.release(reporter)
+    let final_text: str = match outcome {
+        .Ok(text) => text,
+        .Err(freehand.agent.Stop { message }) => fail freehand.agent.Stop { message },
+    }
+    std.sys.Stdio.write_out("$final_text\n") catch {
+        std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot write the final reply to stdout" },
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        provide { http.DnsLookup, std.tasks.PoolTasks } {
+            let args: Cli = try { cli.parse<freehand.Cli>(std.os.args())? } catch { u => return cli.report(u) }
+            try { run(args)? } catch {
+                freehand.agent.Stop { message } => fail_line(message),
+            }
+        }
+    }
+}
+
+priv fn empty_cli() -> Cli {
+    Cli {
+        prompt: [],
+        model: .None,
+        provider: .None,
+        api_style: .None,
+        api_base: .None,
+        api_key_env: .None,
+        api_key: .None,
+        auth: .None,
+        header: [],
+        max_tokens: .None,
+        workdir: .None,
+        session: .None,
+        cont: false,
+        max_turns: .None,
+        bash_timeout_s: .None,
+        tool_output_max_chars: .None,
+        hide_thinking: false,
+        reasoning_effort: .None,
+        plugins: .None,
+        list_models: false,
+    }
+}
+
+test "flags parse into their fields" {
+    let parsed = try {
+        cli.parse<freehand.Cli>(["-m", "gpt-x", "--provider", "opencode-go", "--header", "X-A: 1", "--header", "X-B: 2", "-c", "do", "the", "task"])?
+    } catch {
+        cli.Usage { .. } => empty_cli(),
+    }
+    assert parsed.model == .Some("gpt-x")
+    assert parsed.provider == .Some("opencode-go")
+    assert parsed.header == ["X-A: 1", "X-B: 2"]
+    assert parsed.cont
+    assert parsed.prompt == ["do", "the", "task"]
+}
+
+test "opencode-go preset fills base, key env and style, and flags override them" {
+    let args = Cli { provider: .Some("opencode-go"), model: .Some("kimi-k3"), ..empty_cli() }
+    let base = freehand.config.Config {}
+    let cfg = try { resolve_config(move base, args, true)? } catch {
+        freehand.agent.Stop { .. } => freehand.config.Config {},
+    }
+    assert cfg.provider == "opencode-go"
+    assert cfg.api_style == "chat"
+    assert cfg.api_base == "https://opencode.ai/inference/go/openai/v1"
+    assert cfg.api_key_env == "OPENCODE_API_KEY"
+    assert cfg.models_base == "https://opencode.ai/inference/go/v1"
+    assert cfg.model == "kimi-k3"
+
+    let overridden = Cli {
+        provider: .Some("opencode-go"),
+        api_base: .Some("http://127.0.0.1:4000/v1"),
+        api_style: .Some("anthropic"),
+        header: ["X-Extra: yes"],
+        ..empty_cli()
+    }
+    let base2 = freehand.config.Config {}
+    let cfg2 = try { resolve_config(move base2, overridden, true)? } catch {
+        freehand.agent.Stop { .. } => freehand.config.Config {},
+    }
+    assert cfg2.api_base == "http://127.0.0.1:4000/v1"
+    assert cfg2.api_style == "anthropic"
+    assert cfg2.headers == ["X-Extra: yes"]
+}
+
+test "thinking and plugin flags resolve into the config" {
+    let args = Cli { hide_thinking: true, reasoning_effort: .None, plugins: .Some("bash,edit"), ..empty_cli() }
+    let base = freehand.config.Config {}
+    let cfg = try { resolve_config(move base, args, true)? } catch {
+        freehand.agent.Stop { .. } => freehand.config.Config {},
+    }
+    assert !cfg.show_thinking
+    assert cfg.plugins == ["bash", "edit"]
+    let base2 = freehand.config.Config {}
+    let args2 = Cli { reasoning_effort: .Some("low"), ..empty_cli() }
+    let cfg2 = try { resolve_config(move base2, args2, true)? } catch {
+        freehand.agent.Stop { .. } => freehand.config.Config {},
+    }
+    assert cfg2.reasoning_effort == "low"
+}
+
+test "pick_default prefers deepseek, then the other coding models, then the first listed" {
+    assert pick_default(["kimi-k3", "deepseek-v4.1-flash", "glm-5.4"]) == "deepseek-v4.1-flash"
+    assert pick_default(["kimi-k3", "glm-5.4"]) == "kimi-k3"
+    assert pick_default(["some-new-model"]) == "some-new-model"
+    assert pick_default([]) == ""
+}
+
+test "an unknown provider is rejected with the list of known ones" {
+    let args = Cli { provider: .Some("nope"), ..empty_cli() }
+    let base3 = freehand.config.Config {}
+    let result: str = try {
+        let c = resolve_config(move base3, args, true)?
+        c.provider
+    } catch {
+        freehand.agent.Stop { message } => message,
+    }
+    assert result.contains("unknown provider 'nope'")
+    assert result.contains("opencode-go")
+}

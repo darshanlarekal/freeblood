@@ -1,0 +1,177 @@
+namespace freehand.skills
+
+/// One Agent Skill: a directory with a SKILL.md whose frontmatter has a name and a description.
+pub struct Skill {
+    pub name: str,
+    pub description: str,
+    pub path: str,
+    pub model_invocation: bool = true,
+}
+
+fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "."
+}
+
+fn fhb_home() -> str needs { std.sys.Env } {
+    std.sys.Env.var("FHB_HOME") ?? "${home_dir()}/.fhb"
+}
+
+/// Where skills are looked for, global first then local, so a project skill overrides a global one
+/// of the same name: $FHB_HOME/skills, ~/.agent/skills, ~/.agents/skills, then the workdir's
+/// .agent/skills and .agents/skills.
+pub fn dirs(workdir: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    out.push("${fhb_home()}/skills")
+    out.push("${home_dir()}/.agent/skills")
+    out.push("${home_dir()}/.agents/skills")
+    let wd = if workdir.is_empty() { "." } else { workdir }
+    out.push("${wd}/.agent/skills")
+    out.push("${wd}/.agents/skills")
+    out
+}
+
+/// The `key: value` lines between the two `---` lines that open a SKILL.md. Quoted values are
+/// unquoted; indented lines after `>` or `|` continue the previous key.
+pub fn parse_front_matter(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let lines = text.split("\n")
+    if lines.len() == 0 { return out }
+    if lines[0].trim() != "---" { return out }
+    let cur_key = ""
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.trim() == "---" { break }
+        if !cur_key.is_empty() && (line.starts_with(" ") || line.starts_with("\t")) {
+            let prev: str = match out.lookup(cur_key) { .Some(v) => v.clone(), .None => "" }
+            let joined = "${prev} ${line.trim()}".trim().clone()
+            out.insert(cur_key.clone(), joined)
+            continue
+        }
+        let idx = line.find(":") catch { std.NotFound { .. } => line.len() }
+        if idx >= line.len() { continue }
+        let key: view str = line[0..idx]
+        let val: view str = line[idx + 1..]
+        let k = key.trim().clone()
+        if k.is_empty() || k.starts_with("#") { continue }
+        let mut_v = val.trim().clone()
+        if mut_v == ">" || mut_v == "|" || mut_v == ">-" || mut_v == "|-" { mut_v = "" }
+        if mut_v.len() >= 2 && ((mut_v.starts_with("\"") && mut_v.ends_with("\"")) || (mut_v.starts_with("'") && mut_v.ends_with("'"))) {
+            mut_v = mut_v[1..mut_v.len() - 1].clone()
+        }
+        cur_key = k.clone()
+        out.insert(k, mut_v)
+    }
+    out
+}
+
+fn model_invocation(value: Option<str>) -> bool {
+    match value {
+        .Some(v) => {
+            let t = v.trim()
+            !(t == "true" || t == "True" || t == "TRUE" || t == "yes" || t == "YES" || t == "1")
+        },
+        .None => true,
+    }
+}
+
+/// Loads skills from the given directories; a later directory replaces an earlier one by name.
+pub fn load_dirs(dirs: Vec<str>) -> Vec<Skill> needs { std.sys.Fs } {
+    let out: Vec<Skill> = []
+    for root in dirs {
+        let root_exists = std.sys.Fs.exists(root) catch { std.sys.IoError { .. } => false }
+        if !root_exists { continue }
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => [] }
+        for e in entries {
+            let dir_name = e.name.clone()
+            let file = "${root}/${dir_name}/SKILL.md"
+            let file_exists = std.sys.Fs.exists(file) catch { std.sys.IoError { .. } => false }
+            if !file_exists { continue }
+            let text = std.sys.Fs.read_text(file) ?? ""
+            if text.is_empty() { continue }
+            let head_end = text.floor_char_boundary(std.num.min(text.len(), 8000))
+            let head: view str = text[0..head_end]
+            let meta = parse_front_matter(head)
+            let name_meta: str = match meta.lookup("name") { .Some(v) => v.clone(), .None => "" }
+            let name: str = if name_meta.trim().is_empty() { dir_name.clone() } else { name_meta.trim().clone() }
+            let desc_raw: str = match meta.lookup("description") { .Some(v) => v.clone(), .None => "" }
+            let description: str = collapse_ws(desc_raw)
+            let dis: Option<str> = match meta.lookup("disable-model-invocation") { .Some(v) => Option<str>.Some(v.clone()), .None => Option<str>.None }
+            let inv = model_invocation(dis)
+            // replace an earlier skill of the same name
+            let kept: Vec<Skill> = []
+            for s in move out {
+                if s.name != name { kept.push(s) }
+            }
+            out = kept
+            out.push(Skill {
+                name: name,
+                description: description,
+                path: file,
+                model_invocation: inv,
+            })
+        }
+    }
+    out
+}
+
+fn collapse_ws(text: str) -> str {
+    let out = ""
+    let first = true
+    for part in text.split(" ") {
+        for piece in part.split("\t") {
+            let t = piece.trim()
+            if t.is_empty() { continue }
+            if !first { out.push(" ") }
+            out.push(t)
+            first = false
+        }
+    }
+    out
+}
+
+/// Loads skills from the global and local directories for `workdir`.
+pub fn load(workdir: str) -> Vec<Skill> needs { std.sys.Fs, std.sys.Env } {
+    load_dirs(dirs(workdir))
+}
+
+/// The `<skills>` block for the model's context; empty when there are none.
+pub fn block(skills: Vec<Skill>) -> str {
+    let rows = ""
+    let count: u64 = 0
+    for s in skills {
+        if !s.model_invocation { continue }
+        if count > 0 { rows.push("\n") }
+        rows.push("- ${s.name}: ${s.description} (${s.path})")
+        count += 1
+    }
+    if count == 0 { return "" }
+    "<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a file when your task matches its description.\n${rows}\n</skills>"
+}
+
+test "front matter reads name, description and the disable flag" {
+    let meta = parse_front_matter("---\nname: my-skill\ndescription: \"Does a thing\"\ndisable-model-invocation: true\n---\nbody")
+    assert (meta.lookup("name") ?? "") == "my-skill"
+    assert (meta.lookup("description") ?? "") == "Does a thing"
+    assert !model_invocation(meta.lookup("disable-model-invocation"))
+    assert parse_front_matter("no front matter").len() == 0
+}
+
+test "load_dirs reads SKILL.md files and a later directory overrides an earlier one" {
+    provide { std.sys.SystemFs } {
+        let base = "/tmp/opencode/fhb-skills-test"
+        let _ = try std.sys.Fs.make_dir_all("${base}/global/alpha")
+        let _ = try std.sys.Fs.make_dir_all("${base}/global/beta")
+        let _ = try std.sys.Fs.make_dir_all("${base}/proj/alpha")
+        let _ = try std.sys.write_text("${base}/global/alpha/SKILL.md", "---\nname: alpha\ndescription: global alpha\n---\n")
+        let _ = try std.sys.write_text("${base}/global/beta/SKILL.md", "---\nname: beta\ndescription: global beta\n---\n")
+        let _ = try std.sys.write_text("${base}/proj/alpha/SKILL.md", "---\nname: alpha\ndescription: project alpha\n---\n")
+        let _ = try std.sys.write_text("${base}/proj/notes.txt", "not a skill")
+        let found = load_dirs(["${base}/global", "${base}/proj"])
+        assert found.len() == 2
+        let b = block(found)
+        assert b.contains("- alpha: project alpha (${base}/proj/alpha/SKILL.md)")
+        assert b.contains("- beta: global beta (${base}/global/beta/SKILL.md)")
+        assert b.starts_with("<skills>")
+        assert !b.contains("not a skill")
+    }
+}

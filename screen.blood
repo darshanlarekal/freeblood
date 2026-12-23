@@ -1,0 +1,3107 @@
+namespace freehand.screen
+
+// The interactive screen: a full-screen terminal UI over the same session and agent loop.
+// Header, scrolling transcript, input box and footer; a worker task runs model turns so the
+// screen stays live (spinner, scrolling) while the model works. Slash commands: /login, /logout,
+// /model, /models, /session, /new, /help, /quit.
+
+/// Worker event kinds (the agent loop's own are in freehand.events).
+const EV_TURN_DONE: u8 = 10
+const EV_TURN_FAILED: u8 = 11
+const EV_MODELS: u8 = 12
+const EV_MODELS_FAIL: u8 = 13
+
+const MODAL_NONE: u8 = 0
+const MODAL_KEY: u8 = 1
+const MODAL_PICKER: u8 = 2
+const MODAL_SETTINGS: u8 = 3
+const MODAL_SKILLS: u8 = 4
+const MODAL_RESUME: u8 = 5
+const ESC_QUIT_NS: u64 = 2_000_000_000
+const ESC_HINT: str = "press Esc again to quit"
+
+const SPIN: [str; 6] = ["◜", "◠", "◝", "◞", "◡", "◟"]
+
+// Freeblood's mark: a braille microscope slide with a blood drop and its smear, bright at the drop
+// and deep crimson along the tail.
+const MARK: [str; 5] = ["   ⢀⣆      ", "  ⢀⣾⣿⣦     ", "⢠⠤⠼⢿⣿⣿⣷⣤⢤⡤⡄", "⢸   ⠉⠉⠙⠿⣷⣥⡇", "⠘⠒⠒⠒⠒⠒⠒⠒⠒⠛⠃"]
+const MARK_W: u64 = 11
+
+const VERSION: str = "0.1.0"
+
+// FreeHand's dark palette roles (freehand.fx has the full set).
+const C_ACCENT: u32 = 0xA48BFF
+const C_TEXT: u32 = 0xF5F5F2
+const C_MUTED: u32 = 0x9C9CA1
+const C_FAINT: u32 = 0x9C9CA1
+const C_TOOL: u32 = 0x8FB6FF
+const C_GOOD: u32 = 0x5CC98B
+const C_BAD: u32 = 0xFF6B6B
+const C_WARN: u32 = 0xF2B84B
+
+/// Splits a slash line into its command and trimmed argument: "/login opencode-go" -> ("/login", "opencode-go").
+pub fn parse_slash(line: str) -> (str, str) {
+    let space = line.find(" ") catch { std.NotFound { .. } => line.len() }
+    let cmd: view str = line[0..space]
+    let arg: str = if space < line.len() { line[space + 1..].trim().clone() } else { "" }
+    ("$cmd", arg)
+}
+
+@derive(Copy, std.Eq)
+pub enum Kind { User, Assistant, Tool, ToolOut, Info, Error, Status, Thinking }
+
+pub struct Entry {
+    pub kind: Kind,
+    pub text: str,
+    pub extra: str = "",
+    pub expanded: bool = false,
+    /// True while this entry is still receiving stream deltas.
+    pub streaming: bool = false,
+}
+
+/// What a key asks the loop to do beyond repainting.
+@derive(Copy, std.Eq)
+pub enum Act { Stay, Quit, Turn, FetchModels }
+
+pub struct App {
+    entries: Vec<Entry> = [],
+    input: str = "",
+    cursor: u64 = 0,
+    scroll_up: u64 = 0,
+    busy: bool = false,
+    quit: bool = false,
+    session: str = "",
+    cfg: freehand.config.Config = freehand.config.Config {},
+    global: freehand.config.Config = freehand.config.Config {},
+    status: str = "",
+    modal: u8 = 0,
+    modal_provider: str = "",
+    modal_input: str = "",
+    modal_cursor: u64 = 0,
+    picker_items: Vec<str> = [],
+    picker_index: u64 = 0,
+    picker_filter: str = "",
+    picker_after_fetch: bool = false,
+    esc_ns: u64 = 0,
+    menu_index: u64 = 0,
+    settings_index: u64 = 0,
+    need_skills: bool = false,
+    skills_items: Vec<freehand.skills.Skill> = [],
+    skills_scroll: u64 = 0,
+    need_resume: bool = false,
+    resume_query: str = "",
+    resume_items: Vec<freehand.sessions.Session> = [],
+    resume_index: u64 = 0,
+    resume_filter: str = "",
+    resume_target: Option<str> = Option.None,
+    pending_prompt: Option<str> = Option.None,
+    login_pending: bool = false,
+    need_save: bool = false,
+    need_new_session: bool = false,
+    need_fetch: bool = false,
+    cols: u64 = 80,
+    rows: u64 = 24,
+    started_ns: u64 = 0,
+    picker_ctx: Vec<u64> = [],
+    fetching: bool = false,
+    context_tokens: u64 = 0,
+    cost_text: str = "",
+    tool_cmd: str = "",
+    tool_started_ns: u64 = 0,
+    slam: Option<freehand.fx.Slam> = Option.None,
+    help_open: bool = false,
+}
+
+pub fn App.new(session: str, cfg: freehand.config.Config, global: freehand.config.Config) -> App {
+    App { session: session.clone(), cfg: cfg.clone(), global: global.clone() }
+}
+
+pub fn App.add(mut a: App, kind: Kind, text: str, extra: str) {
+    a.entries.push(Entry { kind: kind, text: text.clone(), extra: extra.clone() })
+}
+
+/// Collapses any thinking block that was streaming live, so it becomes the clickable summary.
+fn collapse_thinking(mut a: App) {
+    for i in 0..a.entries.len() {
+        if a.entries[i].kind is Kind.Thinking && a.entries[i].streaming {
+            a.entries[i].streaming = false
+            a.entries[i].expanded = false
+        }
+    }
+}
+
+/// Ends the live assistant message so the next text delta starts a new entry.
+fn end_assistant_stream(mut a: App) {
+    for i in 0..a.entries.len() {
+        if a.entries[i].kind is Kind.Assistant && a.entries[i].streaming {
+            a.entries[i].streaming = false
+        }
+    }
+}
+
+/// Takes one worker event into the screen state. `now_ns` stamps animations and tool clocks.
+pub fn App.on_worker(mut a: App, ev: freehand.events.Event, now_ns: u64) {
+    match ev.kind {
+        freehand.events.THINK_DELTA => {
+            let n = a.entries.len()
+            if n > 0 && a.entries[n - 1].kind is Kind.Thinking && a.entries[n - 1].streaming {
+                a.entries[n - 1].text.push(ev.text)
+            } else {
+                a.entries.push(Entry { kind: Kind.Thinking, text: ev.text.clone(), expanded: true, streaming: true })
+            }
+        },
+        freehand.events.TEXT_DELTA => {
+            collapse_thinking(mut a)
+            let n = a.entries.len()
+            if n > 0 && a.entries[n - 1].kind is Kind.Assistant && a.entries[n - 1].streaming {
+                a.entries[n - 1].text.push(ev.text)
+            } else {
+                a.entries.push(Entry { kind: Kind.Assistant, text: ev.text.clone(), streaming: true })
+            }
+        },
+        freehand.events.THINKING => {
+            collapse_thinking(mut a)
+            a.add(Kind.Thinking, ev.text, "")
+        },
+        freehand.events.ASSISTANT => {
+            collapse_thinking(mut a)
+            end_assistant_stream(mut a)
+            a.add(Kind.Assistant, ev.text, "")
+        },
+        freehand.events.TOOL_START => {
+            collapse_thinking(mut a)
+            end_assistant_stream(mut a)
+            a.tool_cmd = ev.text.clone()
+            a.tool_started_ns = now_ns
+            a.add(Kind.Tool, "  ${ev.text}", "")
+        },
+        freehand.events.TOOL_END => {
+            a.tool_cmd = ""
+            let preview = first_lines(ev.extra, 2)
+            a.add(Kind.ToolOut, "↳ ${ev.text}", preview)
+        },
+        freehand.events.STATUS => { a.add(Kind.Status, ev.text, "") },
+        freehand.events.METER => {
+            a.context_tokens = std.num.parse_u64(ev.text) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            a.cost_text = ev.extra.clone()
+        },
+        freehand.events.EDIT => {
+            let before = std.num.parse_u64(ev.text) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            let after = std.num.parse_u64(ev.extra) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            a.context_tokens = after
+            if a.cfg.context_window > 0 {
+                let window = a.cfg.context_window.to_f64()
+                let a_pct = std.f64.min(100.0, before.to_f64() * 100.0 / window)
+                let b_pct = std.f64.min(100.0, after.to_f64() * 100.0 / window)
+                let mut_note = "${kfmt(before)} → ${kfmt(after)} tokens"
+                if before > 0 {
+                    let delta = ((after.to_f64() - before.to_f64()) * 100.0 / before.to_f64()).round().to_i64()
+                    mut_note.push(" (${delta}%)")
+                }
+                a.slam = .Some(freehand.fx.Slam.new(a_pct, b_pct, mut_note, true, now_ns))
+            }
+        },
+        EV_TURN_DONE => {
+            collapse_thinking(mut a)
+            end_assistant_stream(mut a)
+            if !ev.text.is_empty() {
+                // When the reply streamed in, the last assistant entry already holds this text.
+                let n = a.entries.len()
+                let dup = n > 0 && a.entries[n - 1].kind is Kind.Assistant && a.entries[n - 1].text == ev.text
+                if !dup { a.add(Kind.Assistant, ev.text, "") }
+            }
+            a.busy = false
+            a.status = ""
+        },
+        EV_TURN_FAILED => {
+            collapse_thinking(mut a)
+            end_assistant_stream(mut a)
+            a.add(Kind.Error, "error: ${ev.text}", "")
+            a.busy = false
+            a.status = ""
+        },
+        EV_MODELS => {
+            a.busy = false
+            a.fetching = false
+            a.status = ""
+            let ids = split_lines(ev.text)
+            let ctxs = split_contexts(ev.extra)
+            if a.login_pending {
+                a.login_pending = false
+                let served = ids.len() > 0
+                if served {
+                    let count = ids.len()
+                    if a.cfg.model.is_empty() || !ids.contains(a.cfg.model.clone()) {
+                        a.cfg.model = freehand.pick_default(ids.clone())
+                        a.add(Kind.Info, "logged in to ${a.cfg.provider} · $count models available · using ${a.cfg.model}", "")
+                    } else {
+                        a.add(Kind.Info, "logged in to ${a.cfg.provider} · model ${a.cfg.model}", "")
+                    }
+                    a.adopt_context(ids, ctxs)
+                } else {
+                    a.add(Kind.Info, "logged in to ${a.cfg.provider}", "")
+                }
+                a.global.model = a.cfg.model.clone()
+                a.global.context_window = a.cfg.context_window
+                a.need_save = true
+            } else if a.picker_after_fetch {
+                a.picker_after_fetch = false
+                if ids.len() == 0 {
+                    a.add(Kind.Error, "the provider listed no models", "")
+                } else {
+                    a.modal = MODAL_PICKER
+                    a.picker_items = move ids
+                    a.picker_ctx = move ctxs
+                    a.picker_index = 0
+                    a.picker_filter = ""
+                    a.status = ""
+                }
+            } else {
+                let text = std.text.join(ids, "\n")
+                a.add(Kind.Info, text, "")
+            }
+        },
+        EV_MODELS_FAIL => {
+            a.busy = false
+            a.fetching = false
+            a.picker_after_fetch = false
+            if a.login_pending {
+                a.login_pending = false
+                a.add(Kind.Info, "logged in to ${a.cfg.provider}; could not fetch the model list: ${ev.text}", "")
+                a.need_save = true
+                a.status = ""
+            } else {
+                a.add(Kind.Error, "could not fetch the model list: ${ev.text}", "")
+                a.status = ""
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Sets the context window for the chosen model from the fetched list (when the service reports one).
+pub fn App.adopt_context(mut a: App, ids: Vec<str>, ctxs: Vec<u64>) {
+    for i in 0..ids.len() {
+        if ids[i] == a.cfg.model && i < ctxs.len() && ctxs[i] > 0 {
+            a.cfg.context_window = ctxs[i]
+        }
+    }
+}
+
+fn apply_preset(mut cfg: freehand.config.Config, provider: str) {
+    match freehand.presets.lookup(provider) {
+        .Some(p) => {
+            cfg.provider = p.name.clone()
+            cfg.api_style = p.api_style.clone()
+            cfg.api_base = p.api_base.clone()
+            cfg.api_key_env = p.api_key_env.clone()
+            cfg.models_base = p.models_base.clone()
+        },
+        .None => {},
+    }
+}
+
+/// Enter in the key modal: apply the provider preset (when switching), store the key, and ask the
+/// loop to fetch the model list.
+fn submit_modal(mut a: App) {
+    let provider = a.modal_provider.clone()
+    let key = a.modal_input.trim().clone()
+    if key.is_empty() && a.cfg.api_key.is_empty() && a.global.api_key.is_empty() {
+        a.status = "no API key entered — paste one, or Esc to cancel"
+        a.modal_input = ""
+        a.modal_cursor = 0
+        return
+    }
+    if a.cfg.provider != provider { apply_preset(mut a.cfg, provider) }
+    if a.global.provider != provider { apply_preset(mut a.global, provider) }
+    if !key.is_empty() {
+        a.cfg.api_key = key.clone()
+        a.global.api_key = key
+    } else if a.cfg.api_key.is_empty() {
+        a.cfg.api_key = a.global.api_key.clone()
+    }
+    a.modal = MODAL_NONE
+    a.modal_input = ""
+    a.modal_cursor = 0
+    a.login_pending = true
+    a.need_save = true
+    a.need_fetch = true
+    a.busy = true
+    a.status = "fetching models for $provider…"
+}
+
+fn slash(mut a: App, line: str) -> Act {
+    let (raw_cmd, raw_arg) = parse_slash(line)
+    let cmd: str = if raw_cmd == "/models" { "/model" } else { raw_cmd.clone() }
+    let arg: str = if raw_cmd == "/models" { "" } else { raw_arg }
+    a.input = ""
+    a.cursor = 0
+    a.menu_index = 0
+    a.help_open = false
+    if cmd == "/quit" || cmd == "/exit" {
+        a.quit = true
+        return Act.Quit
+    }
+    if cmd == "/help" {
+        a.add(Kind.Info, help_text(), "")
+        return Act.Stay
+    }
+    if cmd == "/reasoning" || cmd == "/effort" {
+        let lvl = arg.trim()
+        if lvl.is_empty() {
+            cycle_reasoning(mut a)
+        } else if lvl == "low" || lvl == "medium" || lvl == "high" || lvl == "max" {
+            a.cfg.reasoning_effort = lvl.clone()
+            a.global.reasoning_effort = lvl.clone()
+            a.need_save = true
+            a.status = ""
+        } else {
+            a.status = "reasoning must be low, medium, high or max"
+        }
+        return Act.Stay
+    }
+    if cmd == "/skills" {
+        a.need_skills = true
+        return Act.Stay
+    }
+    if cmd == "/mcp" {
+        if a.cfg.mcp_servers.len() == 0 {
+            a.add(Kind.Info, "no MCP servers configured; add \"mcp_servers\" to config.json (command or url)", "")
+        } else {
+            let out = "MCP servers:"
+            for s in a.cfg.mcp_servers {
+                out.push("\n- ${s.name}: ${freehand.mcp.describe(s)}")
+            }
+            out.push("\nuse them with: fhb mcp tools <name> · fhb mcp call <name> <tool> '<json>'")
+            a.add(Kind.Info, out, "")
+        }
+        return Act.Stay
+    }
+    if cmd == "/settings" {
+        a.modal = MODAL_SETTINGS
+        a.settings_index = 0
+        a.status = ""
+        return Act.Stay
+    }
+    if cmd == "/session" {
+        let key_state: str = if a.cfg.api_key.is_empty() && a.global.api_key.is_empty() { "none" } else { "stored" }
+        a.add(Kind.Info, "session: ${a.session}\nprovider: ${a.cfg.provider} (${a.cfg.api_style})\napi base: ${a.cfg.api_base}\nmodel: ${a.cfg.model}\nkey: $key_state", "")
+        return Act.Stay
+    }
+    if cmd == "/login" {
+        let provider: str = if arg.is_empty() { a.cfg.provider.clone() } else { arg.clone() }
+        match freehand.presets.lookup(provider) {
+            .Some(p) => {
+                a.modal = MODAL_KEY
+                a.modal_provider = p.name.clone()
+                a.modal_input = ""
+                a.modal_cursor = 0
+                a.status = "paste the API key for $provider (hidden) · Enter keeps the saved key · Esc cancels"
+            },
+            .None => { a.status = "unknown provider '$provider'; known: ${freehand.presets.names()}" },
+        }
+        return Act.Stay
+    }
+    if cmd == "/logout" {
+        a.cfg.api_key = ""
+        a.global.api_key = ""
+        a.need_save = true
+        a.status = "logged out; the stored key was removed"
+        return Act.Stay
+    }
+    if cmd == "/model" {
+        if a.busy {
+            a.status = "still working — wait for the turn to finish"
+            return Act.Stay
+        }
+        if arg.is_empty() {
+            a.picker_after_fetch = true
+            a.need_fetch = true
+            a.busy = true
+            a.fetching = true
+            a.status = "fetching models…"
+            return Act.FetchModels
+        }
+        a.cfg.model = arg.clone()
+        a.global.model = arg.clone()
+        a.need_save = true
+        a.status = "model set to $arg"
+        return Act.Stay
+    }
+    if cmd == "/new" {
+        a.need_new_session = true
+        return Act.Stay
+    }
+    if cmd == "/resume" {
+        if a.busy {
+            a.status = "still working — wait for the turn to finish"
+            return Act.Stay
+        }
+        a.need_resume = true
+        a.resume_query = arg.clone()
+        return Act.Stay
+    }
+    a.status = "unknown command '$cmd' — try /help"
+    Act.Stay
+}
+
+/// Slash commands that match a partial command input ("/" or "/mo"), exact match first.
+pub fn slash_matches(input: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !input.starts_with("/") || input.contains(" ") { return out }
+    let all = ["/login", "/logout", "/model", "/reasoning", "/session", "/settings", "/skills", "/mcp", "/resume", "/new", "/help", "/quit", "/exit"]
+    for c in all { if c == input { out.push(c.clone()) } }
+    for c in all { if c != input && c.starts_with(input) { out.push(c.clone()) } }
+    out
+}
+
+/// Indices of the resume list matching the current filter text.
+pub fn resume_filtered(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let f = a.resume_filter.trim()
+    for i in 0..a.resume_items.len() {
+        let s = a.resume_items[i]
+        if f.is_empty() || s.id.contains(f) || s.title.contains(f) || s.model.contains(f) || s.dir.contains(f) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// The models the picker shows for the current filter text.
+pub fn picker_filtered(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    let f = a.picker_filter.trim()
+    for id in a.picker_items {
+        if f.is_empty() || id.contains(f) { out.push(id.clone()) }
+    }
+    out
+}
+
+fn clear_esc_hint(mut a: App) {
+    if a.esc_ns != 0 {
+        a.esc_ns = 0
+        if a.status == ESC_HINT { a.status = "" }
+    }
+}
+
+/// Inserts pasted text into the active input (newlines flattened to spaces).
+pub fn App.insert_paste(mut a: App, paste: str) {
+    let clean = paste.replace("\n", " ").replace("\r", " ")
+    if a.modal == MODAL_KEY {
+        let (s, c) = insert_at(a.modal_input, a.modal_cursor, clean)
+        a.modal_input = s
+        a.modal_cursor = c
+    } else if a.modal == MODAL_PICKER {
+        let (s, _) = insert_at(a.picker_filter, a.picker_filter.len(), clean)
+        a.picker_filter = s
+        a.picker_index = 0
+    } else if a.modal == MODAL_RESUME {
+        let (s, _) = insert_at(a.resume_filter, a.resume_filter.len(), clean)
+        a.resume_filter = s
+        a.resume_index = 0
+    } else {
+        let (s, c) = insert_at(a.input, a.cursor, clean)
+        a.input = s
+        a.cursor = c
+        a.menu_index = 0
+    }
+}
+
+/// One terminal event's effect on the screen. `now_ns` is the monotonic clock for Esc-twice quit.
+pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Act {
+    match ev {
+        terminal.Event.Paste { .. } => {
+            a.insert_paste(paste)
+            Act.Stay
+        },
+        terminal.Event.Mouse { kind, button, row, .. } => {
+            if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+                let up = kind == terminal.MOUSE_SCROLL_UP
+                if a.modal == MODAL_SKILLS {
+                    // skills_scroll is an offset from the top (unlike the transcript's
+                    // from-bottom scroll_up), so wheel down moves deeper into the list.
+                    if up {
+                        if a.skills_scroll > 3 { a.skills_scroll -= 3 } else { a.skills_scroll = 0 }
+                    } else {
+                        a.skills_scroll += 3
+                    }
+                } else if a.modal == MODAL_PICKER {
+                    let shown = picker_filtered(a)
+                    if shown.len() > 0 {
+                        if up {
+                            if a.picker_index > 0 { a.picker_index -= 1 } else { a.picker_index = shown.len() - 1 }
+                        } else {
+                            a.picker_index = (a.picker_index + 1) % shown.len()
+                        }
+                    }
+                } else if a.modal == MODAL_RESUME {
+                    let shown = resume_filtered(a)
+                    if shown.len() > 0 {
+                        if up {
+                            if a.resume_index > 0 { a.resume_index -= 1 } else { a.resume_index = shown.len() - 1 }
+                        } else {
+                            a.resume_index = (a.resume_index + 1) % shown.len()
+                        }
+                    }
+                } else if a.modal == MODAL_SETTINGS {
+                    if up {
+                        if a.settings_index > 0 { a.settings_index -= 1 } else { a.settings_index = SETTINGS_ROWS - 1 }
+                    } else {
+                        a.settings_index = (a.settings_index + 1) % SETTINGS_ROWS
+                    }
+                } else if up {
+                    a.scroll_up += 3
+                } else if a.scroll_up > 3 {
+                    a.scroll_up -= 3
+                } else {
+                    a.scroll_up = 0
+                }
+            } else if kind == terminal.MOUSE_PRESS && button == 0 && a.modal == MODAL_NONE {
+                click_at(mut a, row)
+            }
+            Act.Stay
+        },
+        terminal.Event.Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return Act.Stay }
+            // Kitty reports bare modifier presses (left/right shift, ctrl, alt, super, hyper, meta):
+            // they type nothing and must not be inserted into the input.
+            if code >= 57441 && code <= 57454 { return Act.Stay }
+
+            // ---- API key modal (masked input) ----
+            if a.modal == MODAL_KEY {
+                if code == terminal.KEY_ESCAPE {
+                    a.modal = MODAL_NONE
+                    a.modal_input = ""
+                    a.modal_cursor = 0
+                    a.status = "login cancelled"
+                    return Act.Stay
+                }
+                if code == terminal.KEY_ENTER {
+                    submit_modal(mut a)
+                    return Act.Stay
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    let (s, c) = backspace_at(a.modal_input, a.modal_cursor)
+                    a.modal_input = s
+                    a.modal_cursor = c
+                    return Act.Stay
+                }
+                if code == terminal.KEY_DELETE {
+                    let (s, c) = delete_at(a.modal_input, a.modal_cursor)
+                    a.modal_input = s
+                    a.modal_cursor = c
+                    return Act.Stay
+                }
+                if code == terminal.KEY_LEFT {
+                    a.modal_cursor = prev_boundary(a.modal_input, a.modal_cursor)
+                    return Act.Stay
+                }
+                if code == terminal.KEY_RIGHT {
+                    a.modal_cursor = next_boundary(a.modal_input, a.modal_cursor)
+                    return Act.Stay
+                }
+                if code == terminal.KEY_HOME {
+                    a.modal_cursor = 0
+                    return Act.Stay
+                }
+                if code == terminal.KEY_END {
+                    a.modal_cursor = a.modal_input.len()
+                    return Act.Stay
+                }
+                if (mods & terminal.MOD_CTRL) != 0 || (mods & terminal.MOD_ALT) != 0 { return Act.Stay }
+                if code >= 32 && code != 127 {
+                    let ch = char_to_str(code)
+                    let (s, c) = insert_at(a.modal_input, a.modal_cursor, ch)
+                    a.modal_input = s
+                    a.modal_cursor = c
+                }
+                return Act.Stay
+            }
+
+            // ---- skills panel ----
+            if a.modal == MODAL_SKILLS {
+                if code == terminal.KEY_ESCAPE {
+                    a.modal = MODAL_NONE
+                    return Act.Stay
+                }
+                if code == terminal.KEY_UP {
+                    if a.skills_scroll > 0 { a.skills_scroll -= 1 }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_DOWN {
+                    a.skills_scroll += 1
+                    return Act.Stay
+                }
+                if code == terminal.KEY_PAGE_UP {
+                    if a.skills_scroll > 10 { a.skills_scroll -= 10 } else { a.skills_scroll = 0 }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_PAGE_DOWN {
+                    a.skills_scroll += 10
+                    return Act.Stay
+                }
+                return Act.Stay
+            }
+
+            // ---- resume session modal ----
+            if a.modal == MODAL_RESUME {
+                if code == terminal.KEY_ESCAPE {
+                    a.modal = MODAL_NONE
+                    a.status = ""
+                    return Act.Stay
+                }
+                let shown = resume_filtered(a)
+                if code == terminal.KEY_ENTER {
+                    if shown.len() > 0 {
+                        let idx = std.num.min(a.resume_index, shown.len() - 1)
+                        let dir = a.resume_items[shown[idx]].dir.clone()
+                        a.modal = MODAL_NONE
+                        a.resume_filter = ""
+                        a.resume_target = Option<str>.Some(dir)
+                        a.status = "resuming…"
+                    }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_UP {
+                    if a.resume_index > 0 {
+                        a.resume_index -= 1
+                    } else if shown.len() > 0 {
+                        a.resume_index = shown.len() - 1
+                    }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_DOWN {
+                    if shown.len() > 0 { a.resume_index = (a.resume_index + 1) % shown.len() }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_PAGE_UP {
+                    if a.resume_index > 5 { a.resume_index -= 5 } else { a.resume_index = 0 }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_PAGE_DOWN {
+                    if shown.len() > 0 {
+                        let next = a.resume_index + 5
+                        a.resume_index = if next >= shown.len() { shown.len() - 1 } else { next }
+                    }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    let (s, _) = backspace_at(a.resume_filter, a.resume_filter.len())
+                    a.resume_filter = s
+                    a.resume_index = 0
+                    return Act.Stay
+                }
+                if (mods & terminal.MOD_CTRL) != 0 || (mods & terminal.MOD_ALT) != 0 { return Act.Stay }
+                if code >= 32 && code != 127 {
+                    let ch = char_to_str(code)
+                    let (s, _) = insert_at(a.resume_filter, a.resume_filter.len(), ch)
+                    a.resume_filter = s
+                    a.resume_index = 0
+                }
+                return Act.Stay
+            }
+
+            // ---- settings modal ----
+            if a.modal == MODAL_SETTINGS {
+                if code == terminal.KEY_ESCAPE {
+                    a.modal = MODAL_NONE
+                    a.status = "settings saved"
+                    return Act.Stay
+                }
+                if code == terminal.KEY_UP {
+                    if a.settings_index > 0 { a.settings_index -= 1 } else { a.settings_index = SETTINGS_ROWS - 1 }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_DOWN {
+                    a.settings_index = (a.settings_index + 1) % SETTINGS_ROWS
+                    return Act.Stay
+                }
+                if code == terminal.KEY_ENTER || code == terminal.KEY_RIGHT || code == terminal.KEY_LEFT || code == 32 {
+                    apply_setting(mut a, a.settings_index)
+                    return Act.Stay
+                }
+                return Act.Stay
+            }
+
+            // ---- model picker modal ----
+            if a.modal == MODAL_PICKER {
+                if code == terminal.KEY_ESCAPE {
+                    a.modal = MODAL_NONE
+                    a.status = "model selection cancelled"
+                    return Act.Stay
+                }
+                let shown = picker_filtered(a)
+                if code == terminal.KEY_ENTER {
+                    if shown.len() > 0 {
+                        let idx = std.num.min(a.picker_index, shown.len() - 1)
+                        let chosen = shown[idx].clone()
+                        a.cfg.model = chosen.clone()
+                        a.global.model = chosen.clone()
+                        a.adopt_context(shown.clone(), a.picker_ctx.clone())
+                        a.global.context_window = a.cfg.context_window
+                        a.need_save = true
+                        a.modal = MODAL_NONE
+                        a.status = "model set to $chosen"
+                    }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_UP {
+                    if a.picker_index > 0 {
+                        a.picker_index -= 1
+                    } else if shown.len() > 0 {
+                        a.picker_index = shown.len() - 1
+                    }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_DOWN {
+                    if shown.len() > 0 { a.picker_index = (a.picker_index + 1) % shown.len() }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_PAGE_UP {
+                    if a.picker_index > 8 { a.picker_index -= 8 } else { a.picker_index = 0 }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_PAGE_DOWN {
+                    if shown.len() > 0 {
+                        let next = a.picker_index + 8
+                        a.picker_index = if next >= shown.len() { shown.len() - 1 } else { next }
+                    }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    let (s, _) = backspace_at(a.picker_filter, a.picker_filter.len())
+                    a.picker_filter = s
+                    a.picker_index = 0
+                    return Act.Stay
+                }
+                if (mods & terminal.MOD_CTRL) != 0 || (mods & terminal.MOD_ALT) != 0 { return Act.Stay }
+                if code >= 32 && code != 127 {
+                    let ch = char_to_str(code)
+                    let (s, _) = insert_at(a.picker_filter, a.picker_filter.len(), ch)
+                    a.picker_filter = s
+                    a.picker_index = 0
+                }
+                return Act.Stay
+            }
+
+            // ---- normal mode ----
+            let ctrl_c: u32 = 'c'
+            let ctrl_d: u32 = 'd'
+            let ctrl_u: u32 = 'u'
+            if (mods & terminal.MOD_CTRL) != 0 {
+                if code == ctrl_c {
+                    a.quit = true
+                    return Act.Quit
+                }
+                if code == ctrl_d {
+                    if a.input.is_empty() {
+                        a.quit = true
+                        return Act.Quit
+                    }
+                    let (s, c) = delete_at(a.input, a.cursor)
+                    a.input = s
+                    a.cursor = c
+                    a.menu_index = 0
+                    return Act.Stay
+                }
+                if code == ctrl_u {
+                    a.input = ""
+                    a.cursor = 0
+                    a.menu_index = 0
+                    return Act.Stay
+                }
+                return Act.Stay
+            }
+
+            // Esc: first clears the input and arms quit; a second Esc within 2 s quits. Two Esc bytes
+            // arriving together decode as Alt+Esc, which is the same double press: quit at once.
+            if code == terminal.KEY_ESCAPE {
+                if (mods & terminal.MOD_ALT) != 0 {
+                    a.quit = true
+                    return Act.Quit
+                }
+                if a.help_open {
+                    a.help_open = false
+                    a.esc_ns = 0
+                    a.status = ""
+                    return Act.Stay
+                }
+                if a.esc_ns != 0 && now_ns >= a.esc_ns && now_ns - a.esc_ns <= ESC_QUIT_NS {
+                    a.quit = true
+                    return Act.Quit
+                }
+                a.esc_ns = if now_ns == 0 { 1 } else { now_ns }
+                a.input = ""
+                a.cursor = 0
+                a.menu_index = 0
+                a.status = ESC_HINT
+                return Act.Stay
+            }
+            clear_esc_hint(mut a)
+
+            // "?" on an empty input opens the shortcut sheet; any other key closes it and acts as usual.
+            let question: u32 = '?'
+            if code == question && a.input.is_empty() {
+                a.help_open = !a.help_open
+                a.status = ""
+                return Act.Stay
+            }
+            if a.help_open { a.help_open = false }
+
+            // Shift+Tab cycles the reasoning effort (low -> medium -> high -> max).
+            if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 {
+                cycle_reasoning(mut a)
+                return Act.Stay
+            }
+
+            // Slash-command menu while the input is a partial command.
+            let matches = slash_matches(a.input)
+            if matches.len() > 0 {
+                if code == terminal.KEY_TAB {
+                    let idx = std.num.min(a.menu_index, matches.len() - 1)
+                    a.input = "${matches[idx]} "
+                    a.cursor = a.input.len()
+                    a.menu_index = 0
+                    return Act.Stay
+                }
+                if code == terminal.KEY_UP {
+                    if a.menu_index > 0 { a.menu_index -= 1 } else { a.menu_index = matches.len() - 1 }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_DOWN {
+                    a.menu_index = (a.menu_index + 1) % matches.len()
+                    return Act.Stay
+                }
+                if code == terminal.KEY_ENTER {
+                    let idx = std.num.min(a.menu_index, matches.len() - 1)
+                    let chosen = matches[idx].clone()
+                    a.input = ""
+                    a.cursor = 0
+                    a.menu_index = 0
+                    return slash(mut a, chosen)
+                }
+            }
+
+            if code == terminal.KEY_ENTER {
+                if a.busy {
+                    a.status = "still working — wait for the turn to finish"
+                    return Act.Stay
+                }
+                let line = a.input.trim().clone()
+                if line.is_empty() { return Act.Stay }
+                a.input = ""
+                a.cursor = 0
+                a.menu_index = 0
+                if line.starts_with("/") { return slash(mut a, line) }
+                a.add(Kind.User, line.clone(), "")
+                a.scroll_up = 0
+                a.busy = true
+                a.status = ""
+                a.pending_prompt = .Some(line)
+                return Act.Turn
+            }
+            if code == terminal.KEY_BACKSPACE {
+                let (s, c) = backspace_at(a.input, a.cursor)
+                a.input = s
+                a.cursor = c
+                a.menu_index = 0
+                return Act.Stay
+            }
+            if code == terminal.KEY_DELETE {
+                let (s, c) = delete_at(a.input, a.cursor)
+                a.input = s
+                a.cursor = c
+                a.menu_index = 0
+                return Act.Stay
+            }
+            if code == terminal.KEY_LEFT {
+                a.cursor = prev_boundary(a.input, a.cursor)
+                return Act.Stay
+            }
+            if code == terminal.KEY_RIGHT {
+                a.cursor = next_boundary(a.input, a.cursor)
+                return Act.Stay
+            }
+            if code == terminal.KEY_HOME {
+                a.cursor = 0
+                return Act.Stay
+            }
+            if code == terminal.KEY_END {
+                a.cursor = a.input.len()
+                return Act.Stay
+            }
+            if code == terminal.KEY_UP {
+                a.scroll_up += 1
+                return Act.Stay
+            }
+            if code == terminal.KEY_DOWN {
+                if a.scroll_up > 0 { a.scroll_up -= 1 }
+                return Act.Stay
+            }
+            if code == terminal.KEY_PAGE_UP {
+                a.scroll_up += 10
+                return Act.Stay
+            }
+            if code == terminal.KEY_PAGE_DOWN {
+                if a.scroll_up > 10 { a.scroll_up -= 10 } else { a.scroll_up = 0 }
+                return Act.Stay
+            }
+            if (mods & terminal.MOD_ALT) != 0 { return Act.Stay }
+            if code >= 32 && code != 127 {
+                let ch = char_to_str(code)
+                let (s, c) = insert_at(a.input, a.cursor, ch)
+                a.input = s
+                a.cursor = c
+                a.menu_index = 0
+            }
+            Act.Stay
+        },
+        _ => Act.Stay,
+    }
+}
+
+// ---- text editing helpers ------------------------------------------------------------------------ //
+
+fn char_to_str(code: u32) -> str {
+    let s = ""
+    std.text.push_char(mut s, std.text.Char(code))
+    s
+}
+
+fn prev_boundary(s: str, i: u64) -> u64 {
+    let b: [u8] = s
+    let start = if i > 0 { i - 1 } else { 0 }
+    loop (p: u64 = start) {
+        if p == 0 { break 0 }
+        if (b[p] & 0xC0) != 0x80 { break p }
+        continue(p - 1)
+    }
+}
+
+fn next_boundary(s: str, i: u64) -> u64 {
+    let b: [u8] = s
+    let len = s.len()
+    let start = if i < len { i + 1 } else { len }
+    loop (p: u64 = start) {
+        if p >= len { break len }
+        if (b[p] & 0xC0) != 0x80 { break p }
+        continue(p + 1)
+    }
+}
+
+pub fn insert_at(s: str, cursor: u64, ins: str) -> (str, u64) {
+    let before: view str = s[0..cursor]
+    let after: view str = s[cursor..]
+    ("$before$ins$after", cursor + ins.len())
+}
+
+pub fn backspace_at(s: str, cursor: u64) -> (str, u64) {
+    if cursor == 0 { return (s.clone(), 0) }
+    let prev = prev_boundary(s, cursor)
+    let before: view str = s[0..prev]
+    let after: view str = s[cursor..]
+    ("$before$after", prev)
+}
+
+pub fn delete_at(s: str, cursor: u64) -> (str, u64) {
+    if cursor >= s.len() { return (s.clone(), cursor) }
+    let next = next_boundary(s, cursor)
+    let before: view str = s[0..cursor]
+    let after: view str = s[next..]
+    ("$before$after", cursor)
+}
+
+/// `s` wrapped to `width` columns, split on newlines first.
+pub fn wrap_text(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if width == 0 { out.push(""); return out }
+    for para in text.split("\n") {
+        wrap_paragraph(para, width, mut out)
+    }
+    out
+}
+
+fn wrap_paragraph(text: str, width: u64, mut out: Vec<str>) {
+    let len = text.len()
+    if len == 0 {
+        out.push("")
+        return
+    }
+    let at: u64 = 0
+    while at < len {
+        let lb = ui.tokens.wrap_break(text, at, len, width)
+        let piece: view str = text[at..lb.end]
+        out.push("$piece")
+        if lb.next <= at { break }
+        at = lb.next
+    }
+}
+
+fn first_lines(text: str, max: u64) -> str {
+    let out: Vec<str> = []
+    let n: u64 = 0
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if n >= max { break }
+        out.push(t.clone())
+        n += 1
+    }
+    std.text.join(out, "\n")
+}
+
+fn split_contexts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for line in text.split("\n") {
+        let t = line.trim()
+        if !t.is_empty() { out.push(std.num.parse_u64(t) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }) }
+    }
+    out
+}
+
+/// 48200 -> "48.2K", 1200000 -> "1.2M".
+pub fn kfmt(n: u64) -> str {
+    if n >= 1_000_000 {
+        "${n / 1_000_000}.${(n % 1_000_000) / 100_000}M"
+    } else if n >= 1_000 {
+        "${n / 1_000}.${(n % 1_000) / 100}K"
+    } else {
+        "$n"
+    }
+}
+
+fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let t = line.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+fn session_short(session: str) -> str {
+    let b: [u8] = session
+    let len = session.len()
+    let cut: u64 = loop (p: u64 = len) {
+        if p == 0 { break 0 }
+        if b[p - 1] == '/' { break p }
+        continue(p - 1)
+    }
+    let tail: view str = session[cut..len]
+    "$tail"
+}
+
+fn spinner_glyph(frame: u64) -> str {
+    match frame % 8 {
+        0 => "⠋",
+        1 => "⠙",
+        2 => "⠹",
+        3 => "⠸",
+        4 => "⠼",
+        5 => "⠴",
+        6 => "⠦",
+        _ => "⠧",
+    }
+}
+
+fn help_text() -> str {
+    "/login [provider]  save a provider's API key (hidden) and fetch its models\n/logout            remove the stored API key\n/model [name]      pick a model from a list, or switch to NAME\n/reasoning [level] set or cycle reasoning effort: low, medium, high, max (Shift+Tab cycles)\n/session           show the session directory, provider and model\n/settings          thinking on/off, effort and plugin toggles\n/skills            list the skills found locally and globally\n/mcp               list the configured MCP servers\n/resume [id]       resume an earlier session (picks from a list)
+/new               start a fresh session (same provider and key)\n/help              this list\n/quit              leave (also /exit, Ctrl-C, or Esc twice)\nanything else is sent to the model as your next message\nkeys: Enter send · Shift+Tab cycles reasoning · Up/PgUp or wheel scroll · Tab completes commands · ? shortcuts · Esc Esc quits"
+}
+
+// ---- painting ------------------------------------------------------------------------------------ //
+
+fn st(fg: terminal.Color, attr: terminal.Attr) -> terminal.Style {
+    terminal.Style { fg: fg, bg: terminal.Color.Default, attr: attr }
+}
+
+fn col(hex: u32) -> terminal.Color { terminal.hex_color(hex) }
+
+fn kind_style(k: Kind) -> terminal.Style {
+    match k {
+        Kind.User => freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_BOLD),
+        Kind.Assistant => freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE),
+        Kind.Tool => freehand.fx.style(freehand.fx.SHELL, terminal.ATTR_NONE),
+        Kind.ToolOut => freehand.fx.style(freehand.fx.OK, terminal.ATTR_NONE),
+        Kind.Info => freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE),
+        Kind.Error => freehand.fx.style(freehand.fx.ERR, terminal.ATTR_NONE),
+        Kind.Status => freehand.fx.style(freehand.fx.DIM, terminal.ATTR_DIM),
+        Kind.Thinking => freehand.fx.style(freehand.fx.DIM, terminal.ATTR_ITALIC),
+    }
+}
+
+fn kind_prefix(k: Kind) -> str {
+    match k {
+        Kind.User => "  › ",
+        Kind.Assistant => "  ",
+        Kind.Tool => "  ",
+        Kind.ToolOut => "    ",
+        Kind.Info => "  · ",
+        Kind.Error => "  ! ",
+        Kind.Status => "  ",
+        Kind.Thinking => "  ✻ ",
+    }
+}
+
+struct Seg {
+    text: str,
+    style: terminal.Style,
+}
+
+struct VLine {
+    segs: Vec<Seg>,
+    entry: i64 = -1,
+}
+
+fn vl(text: str, style: terminal.Style) -> VLine {
+    VLine { segs: [Seg { text: text.clone(), style: style }] }
+}
+
+fn vl_entry(text: str, style: terminal.Style, entry: i64) -> VLine {
+    VLine { segs: [Seg { text: text.clone(), style: style }], entry: entry }
+}
+
+/// The welcome banner: the braille blood drop with the crimson spectrum down it, the name and
+/// version, the slogan, and the session's model and directory beside it.
+fn banner_lines(a: App, content_w: u64) -> Vec<VLine> {
+    let out: Vec<VLine> = []
+    let base = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
+    let dim = freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE)
+    for r in 0..5 {
+        let segs: Vec<Seg> = []
+        segs.push(Seg { text: "  ", style: base })
+        let mchars = str_chars(MARK[r])
+        let last = if mchars.len() > 1 { mchars.len() - 1 } else { 1 }
+        for i in 0..mchars.len() {
+            if mchars[i] != ' ' {
+                let t = 0.05 + 0.72 * (i.to_f64() / last.to_f64()) + 0.18 * (r.to_f64() / 4.0)
+                let cs = ""
+                std.text.push_char(mut cs, mchars[i])
+                segs.push(Seg {
+                    text: cs,
+                    style: freehand.fx.style(freehand.fx.ramp_at(t), terminal.ATTR_NONE),
+                })
+            } else {
+                segs.push(Seg { text: " ", style: base })
+            }
+        }
+        let pad: u64 = if mchars.len() < MARK_W { MARK_W - mchars.len() } else { 0 }
+        for i in 0..pad { segs.push(Seg { text: " ", style: base }) }
+        segs.push(Seg { text: "   ", style: base })
+        if r == 1 {
+            segs.push(Seg { text: "Freeblood", style: freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_BOLD) })
+            segs.push(Seg { text: "  v${VERSION}", style: dim })
+        } else if r == 2 {
+            segs.push(Seg { text: "Give the model a freeblood!", style: freehand.fx.style(freehand.fx.DIM, terminal.ATTR_ITALIC) })
+        } else if r == 4 {
+            let line = "${a.cfg.provider}/${a.cfg.model}"
+            segs.push(Seg { text: line, style: dim })
+        } else if r == 5 {
+            segs.push(Seg { text: "${a.cfg.workdir}", style: dim })
+        }
+        out.push(VLine { segs: move segs })
+    }
+    out.push(vl("", base))
+    out
+}
+
+fn str_chars(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in s.chars() { out.push(c) }
+    out
+}
+
+// ---- markdown (assistant replies) ---------------------------------------------------------------- //
+
+priv fn md_style(base: terminal.Style, bold: bool, italic: bool, code: bool, link: bool) -> terminal.Style {
+    let fg = if code { freehand.fx.CODE } else if link { freehand.fx.ACCENT } else { freehand.fx.TEXT }
+    let attr = terminal.ATTR_NONE
+    if bold { attr = terminal.attr_with(attr, terminal.ATTR_BOLD) }
+    if italic { attr = terminal.attr_with(attr, terminal.ATTR_ITALIC) }
+    if link { attr = terminal.attr_with(attr, terminal.ATTR_UNDERLINE) }
+    terminal.Style { fg: freehand.fx.col(fg), bg: base.bg, attr: attr }
+}
+
+/// One line of inline markdown into styled segments: **bold**, `code`, *italic*, [text](url).
+fn md_inline(line: str, base: terminal.Style) -> Vec<Seg> {
+    let segs: Vec<Seg> = []
+    let buf = ""
+    let bold = false
+    let italic = false
+    let code = false
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        if !code && line.byte(i) == '[' {
+            let close = line.find_from("](", i + 1) catch { std.NotFound { .. } => n }
+            if close + 1 < n {
+                let endp = line.find_from(")", close + 2) catch { std.NotFound { .. } => n }
+                if endp < n {
+                    if !buf.is_empty() {
+                        segs.push(Seg { text: buf.clone(), style: md_style(base, bold, italic, code, false) })
+                        buf = ""
+                    }
+                    let label: view str = line[i + 1..close]
+                    segs.push(Seg { text: "$label", style: md_style(base, bold, italic, false, true) })
+                    i = endp + 1
+                    continue
+                }
+            }
+        }
+        if !code && i + 1 < n && line.byte(i) == '*' && line.byte(i + 1) == '*' {
+            if !buf.is_empty() {
+                segs.push(Seg { text: buf.clone(), style: md_style(base, bold, italic, code, false) })
+                buf = ""
+            }
+            bold = !bold
+            i += 2
+            continue
+        }
+        if line.byte(i) == '`' {
+            if !buf.is_empty() {
+                segs.push(Seg { text: buf.clone(), style: md_style(base, bold, italic, code, false) })
+                buf = ""
+            }
+            code = !code
+            i += 1
+            continue
+        }
+        if !code && line.byte(i) == '*' {
+            if !buf.is_empty() {
+                segs.push(Seg { text: buf.clone(), style: md_style(base, bold, italic, code, false) })
+                buf = ""
+            }
+            italic = !italic
+            i += 1
+            continue
+        }
+        let nb = next_boundary(line, i)
+        buf.push(line[i..nb])
+        i = nb
+    }
+    if !buf.is_empty() {
+        segs.push(Seg { text: buf.clone(), style: md_style(base, bold, italic, code, false) })
+    }
+    segs
+}
+
+/// Markdown block lines: fenced code, # headings, bullets and quotes, with inline styling per line.
+fn md_lines(text: str, wrap_w: u64) -> Vec<VLine> {
+    let out: Vec<VLine> = []
+    let base = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
+    let in_code = false
+    let inner_w = if wrap_w > 4 { wrap_w - 2 } else { 1 }
+    for raw in text.split("\n") {
+        let t = raw.trim()
+        if t.starts_with("```") {
+            in_code = !in_code
+            continue
+        }
+        if in_code {
+            for w in wrap_text(raw, inner_w) {
+                let segs: Vec<Seg> = []
+                segs.push(Seg { text: "    ", style: base })
+                segs.push(Seg { text: w.clone(), style: freehand.fx.style(freehand.fx.CODE, terminal.ATTR_NONE) })
+                out.push(VLine { segs: move segs })
+            }
+            continue
+        }
+        if t.is_empty() {
+            out.push(vl("  ", base))
+            continue
+        }
+        let hcount: u64 = 0
+        while hcount < raw.len() && raw.byte(hcount) == '#' { hcount += 1 }
+        let is_heading = hcount > 0 && hcount <= 6 && hcount < raw.len() && raw.byte(hcount) == ' '
+        let content: str = if is_heading { raw[hcount + 1..].trim().clone() } else { t.clone() }
+        let content2: str = if !is_heading && (content.starts_with("- ") || content.starts_with("* ")) {
+            "• ${content[2..].trim()}"
+        } else if !is_heading && content.starts_with("> ") {
+            "│ ${content[2..]}"
+        } else {
+            content.clone()
+        }
+        for w in wrap_text(content2, if wrap_w > 2 { wrap_w - 2 } else { 1 }) {
+            let segs: Vec<Seg> = []
+            segs.push(Seg { text: "  ", style: base })
+            if is_heading {
+                segs.push(Seg { text: w.clone(), style: freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_BOLD) })
+            } else {
+                for sg in md_inline(w, base) { segs.push(sg.clone()) }
+            }
+            out.push(VLine { segs: move segs })
+        }
+    }
+    out
+}
+
+fn build_lines(a: App, content_w: u64) -> Vec<VLine> {
+    let out = banner_lines(a, content_w)
+    let wrap_w = if content_w > 2 { content_w - 2 } else { 1 }
+    for idx in 0..a.entries.len() {
+        let e = a.entries[idx]
+        let style = kind_style(e.kind)
+        let prefix = kind_prefix(e.kind)
+        let entry_id: i64 = idx.to_i64()
+        if e.kind is Kind.Thinking {
+            if !a.cfg.show_thinking { continue }
+            let n = e.text.len()
+            if e.expanded || e.streaming {
+                let header = if e.streaming {
+                    "  ✻ Thinking… $n chars"
+                } else {
+                    "  ✻ Thinking · $n chars · click to collapse"
+                }
+                out.push(vl_entry(header, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_ITALIC), entry_id))
+                for line in wrap_text(e.text, wrap_w) {
+                    out.push(vl_entry("    ${line}", freehand.fx.style(freehand.fx.DIM, terminal.ATTR_ITALIC), entry_id))
+                }
+            } else {
+                out.push(vl_entry("  ✻ Thinking · $n chars ▸ click to expand", freehand.fx.style(freehand.fx.DIM, terminal.ATTR_ITALIC), entry_id))
+            }
+            out.push(vl("", style))
+            continue
+        }
+        if e.kind is Kind.Assistant {
+            let before = out.len()
+            for l in move md_lines(e.text, wrap_w) { out.push(l) }
+            for j in before..out.len() { out[j].entry = entry_id }
+            out.push(vl("", style))
+            continue
+        }
+        let wrapped = wrap_text(e.text, wrap_w)
+        for i in 0..wrapped.len() {
+            if i == 0 {
+                out.push(vl_entry("${prefix}${wrapped[i]}", style, entry_id))
+            } else {
+                out.push(vl_entry("  ${wrapped[i]}", style, entry_id))
+            }
+        }
+        if e.kind is Kind.ToolOut && !e.extra.is_empty() {
+            for line in wrap_text(e.extra, wrap_w) {
+                out.push(vl_entry("    ${line}", freehand.fx.style(freehand.fx.DIM, terminal.ATTR_DIM), entry_id))
+            }
+        }
+        out.push(vl("", style))
+    }
+    out
+}
+
+fn paint_rule(mut g: terminal.Grid, x: u64, y: u64, w: u64) {
+    let s = ""
+    for i in 0..w { s.push("─") }
+    let _ = terminal.put_str_clipped(mut g, x, y, w, s, freehand.fx.style(freehand.fx.RULE, terminal.ATTR_NONE))
+}
+
+fn first_line(text: str) -> str {
+    for line in text.split("\n") {
+        let t = line.trim()
+        if !t.is_empty() { return t.clone() }
+    }
+    ""
+}
+
+fn duration(secs: f64) -> str {
+    let s = if secs < 0.0 { 0u64 } else { secs.to_u64() }
+    if s < 60 { "${s}s" }
+    else if s < 3600 { "${s / 60}m ${pad2(s % 60)}s" }
+    else { "${s / 3600}h ${pad2((s % 3600) / 60)}m" }
+}
+
+fn pad2(v: u64) -> str {
+    if v < 10 { "0$v" } else { "$v" }
+}
+
+fn paint_input(mut g: terminal.Grid, a: App, y: u64) {
+    let w = g.cols
+    let base = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
+    terminal.clear_rect(mut g, terminal.rect(0, y, w, 1), base)
+    let prompt: str = if a.modal == MODAL_KEY { "key: " } else if a.modal == MODAL_PICKER || a.modal == MODAL_RESUME { "filter: " } else { "› " }
+    let pstyle = if a.modal == MODAL_KEY {
+        freehand.fx.style(freehand.fx.WARN, terminal.ATTR_BOLD)
+    } else {
+        freehand.fx.style(freehand.fx.ACCENT, terminal.ATTR_BOLD)
+    }
+    let x = terminal.put_str_clipped(mut g, 1, y, if w > 1 { w - 1 } else { 1 }, prompt, pstyle)
+    let avail = if w > x + 2 { w - x - 2 } else { 1 }
+
+    let full: str = if a.modal == MODAL_KEY {
+        mask(a.modal_input)
+    } else if a.modal == MODAL_PICKER {
+        a.picker_filter.clone()
+    } else if a.modal == MODAL_RESUME {
+        a.resume_filter.clone()
+    } else {
+        a.input.clone()
+    }
+    let empty_normal = a.modal == MODAL_NONE && a.input.is_empty()
+    let cur_cols: u64 = if a.modal == MODAL_KEY {
+        count_chars(a.modal_input[0..a.modal_cursor])
+    } else if a.modal == MODAL_PICKER {
+        width_of(a.picker_filter)
+    } else if a.modal == MODAL_RESUME {
+        width_of(a.resume_filter)
+    } else {
+        width_of(a.input[0..a.cursor])
+    }
+    if empty_normal {
+        let hint: str = if a.busy {
+            "Write to the model; it reads this before its next step"
+        } else {
+            "Ask anything · / commands · @ files"
+        }
+        let _ = terminal.put_str_clipped(mut g, x, y, avail, hint, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+        if x < w {
+            let cursor_style = terminal.Style { fg: freehand.fx.col(freehand.fx.ACCENT), bg: freehand.fx.col(freehand.fx.ACCENT), attr: terminal.ATTR_NONE }
+            terminal.put_char(mut g, x, y, std.text.Char(32), cursor_style)
+        }
+        return
+    }
+    let start: u64 = 0
+    let cur_rel: u64 = cur_cols
+    if cur_rel >= avail {
+        while cur_rel >= avail && start < full.len() {
+            let nb = next_boundary(full, start)
+            cur_rel -= width_of(full[start..nb])
+            start = nb
+        }
+    }
+    let shown: view str = full[start..]
+    let _ = terminal.put_str_clipped(mut g, x, y, avail, shown, freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE))
+    let cx = x + cur_rel
+    if cx < w {
+        let cursor_style = terminal.Style { fg: freehand.fx.col(freehand.fx.ACCENT), bg: freehand.fx.col(freehand.fx.ACCENT), attr: terminal.ATTR_NONE }
+        terminal.put_char(mut g, cx, y, std.text.Char(32), cursor_style)
+    }
+}
+
+/// While the model works: a breathing dot in the accent, what it is doing with a band of light
+/// sweeping along it, and how long the turn has taken. A running command gets its own line below.
+fn paint_activity(mut g: terminal.Grid, a: App, y: u64, w: u64, now_ns: u64) {
+    let now_s = now_ns.to_f64() / 1_000_000_000.0
+    let pulse = 0.5 + 0.5 * (now_s * std.f64.TAU / freehand.fx.BREATH_S).sin()
+    let dot_color = freehand.fx.tint(freehand.fx.DIM, freehand.fx.ACCENT, 0.35 + 0.65 * pulse)
+    let x = terminal.put_str(mut g, 1, y, " ● ", freehand.fx.style(dot_color, terminal.ATTR_NONE))
+    let last_streaming_text = a.entries.len() > 0 && a.entries[a.entries.len() - 1].kind is Kind.Assistant && a.entries[a.entries.len() - 1].streaming
+    let doing: str = if a.fetching {
+        "Fetching models"
+    } else if a.tool_cmd.len() > 0 {
+        "Running"
+    } else if last_streaming_text {
+        "Writing"
+    } else {
+        "Thinking"
+    }
+    let label = "${doing}…"
+    let cols = freehand.fx.shimmer(label.len(), now_s)
+    let x2 = x
+    let idx: u64 = 0
+    for ch in label.chars() {
+        let s = char_to_str(ch)
+        if x2 < w - 1 {
+            let c = if idx < cols.len() { cols[idx] } else { freehand.fx.DIM }
+            let nx = terminal.put_str_clipped(mut g, x2, y, w - x2 - 1, s, freehand.fx.style(c, terminal.ATTR_NONE))
+            x2 = nx
+        }
+        idx += 1
+    }
+    let elapsed = if a.started_ns > 0 && now_ns > a.started_ns { (now_ns - a.started_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
+    let tail = "  ${duration(elapsed)}"
+    if x2 < w - 1 {
+        let _ = terminal.put_str_clipped(mut g, x2, y, w - x2 - 1, tail, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+    }
+    if a.tool_cmd.len() > 0 && y + 1 < g.rows {
+        let tx = terminal.put_str(mut g, 1, y + 1, " │  ", freehand.fx.style(freehand.fx.RULE, terminal.ATTR_NONE))
+        let tool_secs = if a.tool_started_ns > 0 && now_ns > a.tool_started_ns { (now_ns - a.tool_started_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
+        let clock = " · ${duration(tool_secs)}"
+        let cmd = first_line(a.tool_cmd)
+        let mark_c = if cmd.starts_with("$") { freehand.fx.SHELL } else { freehand.fx.ACCENT }
+        let nb = next_boundary(cmd, 0)
+        let first_ch: str = cmd[0..nb].clone()
+        let rest: str = cmd[nb..].clone()
+        let tx2 = terminal.put_str_clipped(mut g, tx, y + 1, 2, first_ch, freehand.fx.style(mark_c, terminal.ATTR_BOLD))
+        let cw = if w > tx2 + 2 { w - tx2 - 2 } else { 1 }
+        let avail = if cw > clock.len() + 2 { cw - clock.len() } else { 1 }
+        let cx = terminal.put_str_clipped(mut g, tx2, y + 1, avail, rest, freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE))
+        if cx + clock.len() < w {
+            let _ = terminal.put_str_clipped(mut g, cx, y + 1, w - cx - 1, clock, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+        }
+    }
+}
+
+// ---- the slam stage (meter.py) ------------------------------------------------------------------- //
+
+@derive(Copy)
+struct StageCell {
+    ch: u32 = 32,
+    fg: u32 = 0,
+    bold: bool = false,
+    used: bool = false,
+}
+
+fn stage_put(mut cells: Vec<StageCell>, w: u64, row: u64, col: u64, ch: u32, fg: u32, bold: bool) {
+    if row < 4 && col < w {
+        cells[row * w + col] = StageCell { ch: ch, fg: fg, bold: bold, used: true }
+    }
+}
+
+fn stage_text(mut cells: Vec<StageCell>, w: u64, row: u64, col0: u64, text: str, fg: u32, bold: bool) -> u64 {
+    let x = col0
+    for c in text.chars() {
+        if x >= w { break }
+        stage_put(mut cells, w, row, x, c, fg, bold)
+        x += 1
+    }
+    x
+}
+
+fn paint_stage(mut g: terminal.Grid, a: App, slam: freehand.fx.Slam, y0: u64, w: u64, now_ns: u64) {
+    if w < 40 || y0 + 4 > g.rows { return }
+    let gframe = slam.clock(now_ns)
+    let f = gframe - freehand.fx.TRAVEL - freehand.fx.WAIT
+    let tn = freehand.fx.bar_width(w)
+    if tn == 0 { return }
+    let tx: u64 = 10
+    let ox = if w > tn + 8 { w - tn - 6 } else { tx }
+
+    let x: u64 = 0
+    let n: u64 = tn
+    let pct: f64 = slam.a
+    let heat: f64 = 0.0
+    let head: f64 = 0.0
+    let trail: f64 = 0.0
+    let glint: f64 = 0.0
+    let afterglow: f64 = 0.0
+    let hit = f >= freehand.fx.HIT
+    let ht = f - freehand.fx.HIT
+
+    if gframe < freehand.fx.TRAVEL {
+        let u = freehand.fx.ease(gframe / freehand.fx.TRAVEL)
+        x = (ox.to_f64() + (tx.to_f64() - ox.to_f64()) * u).round().to_u64()
+        n = std.num.max(4, (tn.to_f64() + (tn.to_f64() - tn.to_f64()) * u).round().to_u64())
+    } else if f < freehand.fx.END + freehand.fx.HOLD {
+        x = tx
+        n = tn
+        pct = slam.edge(f)
+        let span = std.f64.max(slam.a / std.f64.max(slam.b, 0.1) - 1.0, 0.01)
+        let fade = if hit { std.f64.max(0.0, 1.0 - ht / (freehand.fx.END - freehand.fx.HIT - 6.0)) } else { 1.0 }
+        if hit {
+            heat = fade * (-ht / 14.0).exp()
+        } else if f < freehand.fx.GO {
+            heat = 0.12 * std.f64.min(1.0, std.f64.max(0.0, (f - freehand.fx.ARM) / (freehand.fx.GO - freehand.fx.ARM)))
+        } else {
+            heat = std.f64.max(0.12, (slam.a / std.f64.max(pct, std.f64.max(slam.b, 0.1)) - 1.0) / span)
+        }
+        let speed = if hit { 0.0 } else { abs_f(slam.edge(f) - slam.edge(f - 1.0)) / slam.top_speed }
+        if hit {
+            head = fade * (-ht / 5.0).exp()
+        } else {
+            let pull = 0.3 * std.f64.min(1.0, std.f64.max(0.0, (f - freehand.fx.ARM) / (freehand.fx.GO - freehand.fx.ARM)))
+            head = fade * (pull + 0.7 * std.f64.min(1.0, speed * 1.5))
+        }
+        trail = std.f64.min(n.to_f64() * 0.5, speed * n.to_f64() * 0.6)
+        glint = if hit && ht < 9.0 { (-ht / 2.2).exp() } else { 0.0 }
+        afterglow = if !hit && f >= freehand.fx.GO { 1.0 } else { 0.0 }
+    } else {
+        let u = freehand.fx.ease((gframe - freehand.fx.TRAVEL - freehand.fx.WAIT - freehand.fx.END - freehand.fx.HOLD) / freehand.fx.TRAVEL)
+        pct = slam.b
+        x = (tx.to_f64() + (ox.to_f64() - tx.to_f64()) * u).round().to_u64()
+        n = std.num.max(4, (tn.to_f64() + (tn.to_f64() - tn.to_f64()) * u).round().to_u64())
+    }
+    let xmax = if w > n + 6 { w - n - 6 } else { 0 }
+    x = std.num.min(x, xmax)
+
+    let cells: Vec<StageCell> = []
+    for i in 0..(4 * w) { cells.push(StageCell {}) }
+
+    // Row 1: the label.
+    if hit {
+        let done_label: str = if slam.by_model { "The model edited its own context" } else { "You edited the context" }
+        let flash = freehand.fx.blend(freehand.fx.TEXT, freehand.fx.WHITE, (-(f - freehand.fx.HIT) / 4.0).exp())
+        let bold = (f - freehand.fx.HIT) < 12.0
+        let lx = stage_text(mut cells, w, 1, 0, " ◆ ", flash, bold)
+        let lx2 = stage_text(mut cells, w, 1, lx, done_label, freehand.fx.TEXT, true)
+        if slam.note.len() > 0 {
+            let nx = stage_text(mut cells, w, 1, lx2, " · ", freehand.fx.DIM, false)
+            let _ = stage_text(mut cells, w, 1, nx, slam.note, freehand.fx.TEXT, false)
+        }
+    } else {
+        let secs = gframe / freehand.fx.FPS
+        let pulse = 0.5 - 0.5 * (secs * std.f64.TAU / 1.2).cos()
+        let marks = ["◇", "◈", "◆"]
+        let mi = std.num.min(2, (pulse * 3.0).floor().to_u64())
+        let mcol = freehand.fx.blend(freehand.fx.DIM, freehand.fx.WHITE, 0.2 + 0.8 * pulse)
+        let lx = stage_text(mut cells, w, 1, 0, " ", freehand.fx.TEXT, false)
+        let lx2 = stage_text(mut cells, w, 1, lx, marks[mi], mcol, pulse > 0.66)
+        let lx3 = stage_text(mut cells, w, 1, lx2, " ", freehand.fx.TEXT, false)
+        let doing: str = if slam.by_model { "The model is editing its own context" } else { "Loading your edited context" }
+        let cols = freehand.fx.shimmer(doing.len(), secs)
+        let lx4 = lx3
+        let idx: u64 = 0
+        for c in doing.chars() {
+            let col = if idx < cols.len() { cols[idx] } else { freehand.fx.DIM }
+            stage_put(mut cells, w, 1, lx4, c, col, false)
+            lx4 += 1
+            idx += 1
+        }
+    }
+
+    // Row 2: "context", the bar and the percentage.
+    if x >= 8 {
+        let _ = stage_text(mut cells, w, 2, x - 8, "context", freehand.fx.DIM, false)
+    }
+    let ke = pct / 100.0 * n.to_f64()
+    let ek = std.num.min(n - 1, ke.floor().to_u64())
+    let fr = ke - ke.floor()
+    let last_i: i64 = if fr >= 0.5 || ke >= n.to_f64() {
+        ek.to_i64()
+    } else if ek == 0 {
+        if pct >= 0.5 { 0i64 } else { -1i64 }
+    } else {
+        ek.to_i64() - 1
+    }
+    let freed = slam.a / 100.0 * n.to_f64()
+    for k in 0..n {
+        let col = x + k
+        if col >= w { break }
+        let kf = k.to_f64()
+        if k.to_i64() <= last_i {
+            let toward = std.f64.min(1.0, (kf + 0.5) / std.f64.max(ke, 1.0))
+            let mut_c = freehand.fx.blend(freehand.fx.ACCENT, freehand.fx.WHITE, heat * (0.2 + 0.65 * toward * toward))
+            if k.to_i64() == last_i && head > 0.02 {
+                mut_c = freehand.fx.blend(mut_c, freehand.fx.WHITE, head)
+            }
+            if glint > 0.05 {
+                let gg = glint * std.f64.max(0.0, 1.0 - abs_f(kf + 0.5 - ke) / 4.0)
+                if gg > 0.05 { mut_c = freehand.fx.blend(mut_c, freehand.fx.WHITE, gg) }
+            }
+            stage_put(mut cells, w, 2, col, 0x2501, mut_c, false)
+        } else {
+            let d = kf + 0.5 - ke
+            let mut_c = freehand.fx.RULE
+            if trail > 0.5 && d < trail {
+                let trail_c = freehand.fx.blend(freehand.fx.ACCENT, freehand.fx.WHITE, 0.55 + heat * 0.4)
+                mut_c = freehand.fx.blend(freehand.fx.RULE, trail_c, (1.0 - d / trail).pow(1.1))
+            } else if afterglow > 0.0 && kf < freed {
+                let ag = 0.4 * afterglow * std.f64.max(0.0, 1.0 - d / std.f64.max(2.0, (freed - ke) * 0.7))
+                mut_c = freehand.fx.blend(freehand.fx.RULE, freehand.fx.ACCENT, ag)
+            }
+            stage_put(mut cells, w, 2, col, 0x2501, mut_c, false)
+        }
+    }
+    let number = pad3(pct.round().to_u64())
+    let nxs = x + n + 1
+    if nxs < w {
+        let num_col = freehand.fx.blend(freehand.fx.DIM, freehand.fx.WHITE, heat)
+        let _ = stage_text(mut cells, w, 2, nxs, "${number}%", num_col, heat > 0.3)
+    }
+
+    // Sparks at impact.
+    if hit {
+        let tip = x.to_f64() + slam.b / 100.0 * n.to_f64()
+        for sp in slam.sparks {
+            let lt = ht - sp.delay
+            if lt < 0.5 || lt > sp.life { continue }
+            let backs: [f64; 3] = [0.0, 1.0, 2.0]
+            let dims: [f64; 3] = [1.0, 0.5, 0.22]
+            for bi in 0..3 {
+                let u = lt - backs[bi]
+                if u < 0.0 { continue }
+                let kk = (1.0 - 0.86f64.pow(u)) / 0.14
+                let sx = tip + sp.vx * kk
+                let sy = 2.5 + sp.vy * kk + 0.006 * u * u
+                if sx < 0.0 || sx >= w.to_f64() || sy < 0.0 || sy >= 4.0 { continue }
+                let cx = sx.floor().to_u64()
+                let cy = sy.floor().to_u64()
+                let lit = (1.0 - lt / sp.life) * dims[bi]
+                let frac = sy - sy.floor()
+                let glyph: u32 = if frac < 0.36 { 0x02D9 } else if frac < 0.64 { 0x00B7 } else { '.' }
+                let cell = cells[cy * w + cx]
+                if !cell.used {
+                    let base_c = freehand.fx.blend(freehand.fx.RULE, freehand.fx.ACCENT, 0.4)
+                    let hot_c = freehand.fx.blend(freehand.fx.ACCENT, freehand.fx.WHITE, lit)
+                    stage_put(mut cells, w, cy, cx, glyph, freehand.fx.blend(base_c, hot_c, 0.3 + 0.7 * lit), lit > 0.7)
+                }
+            }
+        }
+    }
+
+    // Shake by a column at impact.
+    let mut_shift: i64 = 0
+    if hit && ht < 8.0 {
+        let (_, r) = freehand.fx.rand_at(f.to_u64())
+        let raw = ((r - 0.5) * 3.2 * (-ht / 3.5).exp()).round()
+        mut_shift = if raw > 0.0 { 1 } else if raw < 0.0 { -1 } else { 0 }
+    }
+    for row in 0..4 {
+        let y = y0 + row
+        for col in 0..w {
+            let cell = cells[row * w + col]
+            if cell.ch == 32 && !cell.used { continue }
+            let tx_col = col.to_i64() + mut_shift
+            if tx_col < 0 || tx_col >= w.to_i64() { continue }
+            let attr = if cell.bold { terminal.ATTR_BOLD } else { terminal.ATTR_NONE }
+            terminal.put_char(mut g, tx_col.to_u64(), y, std.text.Char(cell.ch), freehand.fx.style(cell.fg, attr))
+        }
+    }
+}
+
+fn abs_f(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+fn pad3(v: u64) -> str {
+    if v >= 100 { "$v" } else if v >= 10 { " $v" } else { "  $v" }
+}
+
+/// The command descriptions for the slash menu.
+fn command_desc(cmd: str) -> str {
+    if cmd == "/login" { "save a provider's API key and fetch its models" }
+    else if cmd == "/logout" { "remove the stored API key" }
+    else if cmd == "/model" { "pick a model from a list" }
+    else if cmd == "/reasoning" { "set or cycle reasoning effort: low, medium, high, max (Shift+Tab cycles)" }
+    else if cmd == "/session" { "show the session directory, provider and model" }
+    else if cmd == "/settings" { "thinking, reasoning effort and plugins" }
+    else if cmd == "/skills" { "list the skills found in .agent/skills (local and global)" }
+    else if cmd == "/mcp" { "list the configured MCP servers" }
+    else if cmd == "/resume" { "resume an earlier session" }
+    else if cmd == "/new" { "start a fresh session" }
+    else if cmd == "/help" { "all commands" }
+    else if cmd == "/quit" || cmd == "/exit" { "leave fhb" }
+    else { "" }
+}
+
+fn paint_menu(mut g: terminal.Grid, a: App, matches: Vec<str>, y0: u64, w: u64) {
+    let max_rows: u64 = 8
+    let total = matches.len()
+    let rows_n = std.num.min(total, max_rows)
+    let start = if a.menu_index >= rows_n { a.menu_index + 1 - rows_n } else { 0 }
+    let label_w = std.num.min(14, if w > 30 { w / 3 } else { 10 })
+    for i in 0..rows_n {
+        let k = start + i
+        if k >= total { break }
+        let y = y0 + i
+        let sel = k == a.menu_index
+        if sel {
+            terminal.clear_rect(mut g, terminal.rect(0, y, w, 1), freehand.fx.style_bg(freehand.fx.TEXT, freehand.fx.BAND, terminal.ATTR_NONE))
+        }
+        let marker: str = if sel { " ❯ " } else { "   " }
+        let x = terminal.put_str_clipped(mut g, 1, y, w - 2, marker, freehand.fx.style(if sel { freehand.fx.ACCENT } else { freehand.fx.DIM }, terminal.ATTR_BOLD))
+        let label = std.text.join([matches[k].clone()], "")
+        let _ = terminal.put_str_clipped(mut g, x, y, label_w, label, freehand.fx.style(freehand.fx.ACCENT, if sel { terminal.ATTR_BOLD } else { terminal.ATTR_NONE }))
+        let desc = command_desc(matches[k])
+        if !desc.is_empty() && w > x + label_w + 14 {
+            let _ = terminal.put_str_clipped(mut g, x + label_w, y, w - x - label_w - 2, desc, freehand.fx.style(if sel { freehand.fx.ACCENT } else { freehand.fx.DIM }, terminal.ATTR_NONE))
+        }
+    }
+    if total > max_rows {
+        let y = y0 + rows_n
+        let more = "   ${a.menu_index + 1} of $total · ↑↓ for more"
+        let _ = terminal.put_str_clipped(mut g, 1, y, w - 2, more, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_DIM))
+    }
+}
+
+fn paint_help(mut g: terminal.Grid, a: App, y0: u64, w: u64, rows_avail: u64) {
+    let items = shortcuts()
+    let cols: u64 = if w >= 92 { 3 } else if w >= 60 { 2 } else { 1 }
+    let per_col = (items.len() + cols - 1) / cols
+    let col_w = (w - 2) / cols
+    let key_w: u64 = 16
+    for i in 0..items.len() {
+        let c = i / per_col
+        let r = i % per_col
+        if r >= rows_avail { break }
+        let y = y0 + r
+        let x0 = 1 + c * col_w
+        let (key, what) = items[i]
+        let x = terminal.put_str_clipped(mut g, x0, y, key_w, key, freehand.fx.style(freehand.fx.ACCENT, terminal.ATTR_BOLD))
+        if col_w > key_w {
+            let _ = terminal.put_str_clipped(mut g, x, y, col_w - key_w, what, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+        }
+    }
+}
+
+fn shortcuts() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    out.push(("/", "commands"))
+    out.push(("?", "shortcuts"))
+    out.push(("enter", "send"))
+    out.push(("tab", "complete command"))
+    out.push(("shift+tab", "cycle reasoning"))
+    out.push(("↑ ↓", "scroll"))
+    out.push(("pgup pgdn", "scroll page"))
+    out.push(("wheel", "scroll"))
+    out.push(("esc", "clear input"))
+    out.push(("esc esc", "quit"))
+    out.push(("ctrl+u", "clear input"))
+    out.push(("ctrl+c", "quit"))
+    out.push(("/model", "pick a model"))
+    out.push(("/login", "save a key"))
+    out.push(("/resume", "resume session"))
+    out.push(("/new", "new session"))
+    out
+}
+
+fn paint_footer(mut g: terminal.Grid, a: App, y: u64, w: u64, now_ns: u64) {
+    let flash = !a.status.is_empty()
+    let hint: str = if flash {
+        a.status.clone()
+    } else if a.busy {
+        ""
+    } else {
+        "? for shortcuts"
+    }
+    // Right side: context bar (or tokens) and cost.
+    let mut_right_w: u64 = 0
+    let n = freehand.fx.bar_width(w)
+    let level: Option<f64> = if a.cfg.context_window > 0 && a.context_tokens > 0 {
+        .Some(std.f64.min(1.0, a.context_tokens.to_f64() / a.cfg.context_window.to_f64()))
+    } else {
+        .None
+    }
+    if level is .Some(_) {
+        if n > 0 {
+            mut_right_w += 8 + n + 1 + 4
+        } else {
+            mut_right_w += 12
+        }
+    } else if a.context_tokens > 0 {
+        mut_right_w += kfmt(a.context_tokens).len() + 7
+    }
+    if !a.cost_text.is_empty() { mut_right_w += 3 + a.cost_text.len() }
+
+    let effort: str = a.cfg.reasoning_effort.clone()
+    let model = "  ${a.cfg.model} · ${effort}"
+    let left_limit = if mut_right_w > 0 && w > mut_right_w + 4 { w - mut_right_w - 3 } else if w > 2 { w - 2 } else { 1 }
+    if flash {
+        // A flash message takes the model's place and is never clipped away by the right side.
+        let _ = terminal.put_str_clipped(mut g, 1, y, left_limit, "  ${a.status}", freehand.fx.style(freehand.fx.WARN, terminal.ATTR_NONE))
+    } else {
+        let mx = terminal.put_str_clipped(mut g, 1, y, left_limit, model, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+        if !hint.is_empty() && mx + 3 < left_limit {
+            let _ = terminal.put_str_clipped(mut g, mx + 3, y, left_limit - mx - 3, hint, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+        }
+    }
+    if mut_right_w > 0 && w > mut_right_w + 2 {
+        let mut_rx = w - mut_right_w - 1
+        if level is .Some(lv) {
+            if n > 0 {
+                let lx = terminal.put_str(mut g, mut_rx, y, "context ", freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+                mut_rx = lx
+                let slam_up = a.slam is .Some(_)
+                let ke = lv * n.to_f64()
+                let ek = std.num.min(n - 1, ke.floor().to_u64())
+                let fr = ke - ke.floor()
+                let last_i: i64 = if fr >= 0.5 || ke >= n.to_f64() {
+                    ek.to_i64()
+                } else if ek == 0 {
+                    if lv * 100.0 >= 0.5 { 0i64 } else { -1i64 }
+                } else {
+                    ek.to_i64() - 1
+                }
+                for k in 0..n {
+                    if slam_up {
+                        terminal.put_char(mut g, mut_rx + k, y, std.text.Char(32), freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+                    } else {
+                        let c = if k.to_i64() <= last_i { freehand.fx.ACCENT } else { freehand.fx.RULE }
+                        terminal.put_char(mut g, mut_rx + k, y, std.text.Char(0x2501), freehand.fx.style(c, terminal.ATTR_NONE))
+                    }
+                }
+                mut_rx += n
+                let pct = pad3((lv * 100.0).round().to_u64())
+                let _ = terminal.put_str(mut g, mut_rx + 1, y, "${pct}%", freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+                mut_rx += 1 + 4
+            } else {
+                let pct = (lv * 100.0).round().to_u64()
+                let _ = terminal.put_str(mut g, mut_rx, y, "${pct}% context", freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+                mut_rx += 12
+            }
+        } else if a.context_tokens > 0 {
+            let t = "${kfmt(a.context_tokens)} tokens"
+            let _ = terminal.put_str(mut g, mut_rx, y, t, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+            mut_rx += t.len()
+        }
+        if !a.cost_text.is_empty() {
+            let _ = terminal.put_str_clipped(mut g, mut_rx + 3, y, a.cost_text.len(), a.cost_text, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+        }
+    }
+}
+
+const SETTINGS_ROWS: u64 = 8
+const EFFORTS: [str; 4] = ["low", "medium", "high", "max"]
+
+fn setting_label(row: u64) -> str {
+    match row {
+        0 => "show thinking blocks",
+        1 => "plugin: prompt (system prompt)",
+        2 => "plugin: bash (bash tool)",
+        3 => "plugin: edit (edit tool)",
+        4 => "plugin: skills (.agent/skills catalogue)",
+        5 => "plugin: mcp (MCP servers note)",
+        6 => "plugin: web (web_search + web_fetch tools)",
+        _ => "plugin: meter (per-turn meter note)",
+    }
+}
+
+fn setting_plugin(row: u64) -> str {
+    match row {
+        1 => "prompt",
+        2 => "bash",
+        3 => "edit",
+        4 => "skills",
+        5 => "mcp",
+        6 => "web",
+        _ => "meter",
+    }
+}
+
+fn setting_value(a: App, row: u64) -> (str, bool) {
+    if row == 0 {
+        return (if a.cfg.show_thinking { "on" } else { "off" }, a.cfg.show_thinking)
+    }
+    let name = setting_plugin(row)
+    let on = freehand.plugins.enabled(a.cfg, name)
+    (if on { "on" } else { "off" }, on)
+}
+
+/// Toggles a boolean setting in both the session and the global config.
+fn apply_setting(mut a: App, row: u64) {
+    if row == 0 {
+        let on = !a.cfg.show_thinking
+        a.cfg.show_thinking = on
+        a.global.show_thinking = on
+    } else {
+        let name = setting_plugin(row)
+        let on = !freehand.plugins.enabled(a.cfg, name)
+        freehand.plugins.set(mut a.cfg, name, on)
+        freehand.plugins.set(mut a.global, name, on)
+    }
+    a.need_save = true
+}
+
+/// Advances the reasoning effort one level: low -> medium -> high -> max -> low. Silent: the footer
+/// already shows the level, so no flash is raised.
+fn cycle_reasoning(mut a: App) {
+    let cur = a.cfg.reasoning_effort.clone()
+    let idx: u64 = for i in 0..4 { if EFFORTS[i] == cur { break i } } else { 2 }
+    let next = EFFORTS[(idx + 1) % 4].clone()
+    a.cfg.reasoning_effort = next.clone()
+    a.global.reasoning_effort = next
+    a.need_save = true
+    a.status = ""
+}
+
+/// A left click on the transcript: clicking a thinking block toggles whether it is expanded.
+fn click_at(mut a: App, row: u32) {
+    let w = a.cols
+    let h = a.rows
+    if w < 36 || h < 10 { return }
+    let menu_h = menu_height(a)
+    let help_h = help_height(a, w, h)
+    let below_h: u64 = if menu_h > 0 { menu_h } else if help_h > 0 { help_h } else { 1 }
+    let activity_rows: u64 = if a.busy {
+        if a.tool_cmd.len() > 0 { 2 } else { 1 }
+    } else {
+        0
+    }
+    let stage_rows: u64 = if a.slam is .Some(_) { freehand.fx.STAGE_ROWS } else { 0 }
+    let bottom_h = activity_rows + stage_rows + 1 + 1 + 1 + below_h
+    let conv_h = if h > bottom_h + 1 { h - bottom_h } else { 1 }
+    let y = row.to_u64()
+    if y >= conv_h { return }
+    let content_w = if w > 2 { w - 2 } else { 1 }
+    let lines = build_lines(a, content_w)
+    let total = lines.len()
+    let max_scroll = if total > conv_h { total - conv_h } else { 0 }
+    let scroll = std.num.min(a.scroll_up, max_scroll)
+    let start = if total > conv_h { total - conv_h - scroll } else { 0 }
+    let k = start + y
+    if k >= total { return }
+    let idx = lines[k].entry
+    if idx >= 0 && idx.to_u64() < a.entries.len() {
+        let i = idx.to_u64()
+        if a.entries[i].kind is Kind.Thinking && !a.entries[i].streaming {
+            let expanding = !a.entries[i].expanded
+            a.entries[i].expanded = expanding
+            // Keep the block in view: anchor its header near the top when expanding (so the
+            // thinking text below it is visible), or where it was clicked when collapsing.
+            let new_lines = build_lines(a, content_w)
+            let total2 = new_lines.len()
+            let first_idx: u64 = for j in 0..total2 {
+                if new_lines[j].entry == idx { break j }
+            } else { 0 }
+            let max_scroll2 = if total2 > conv_h { total2 - conv_h } else { 0 }
+            let target_row = if expanding {
+                std.num.min(y, if conv_h > 3 { conv_h / 3 } else { 0 })
+            } else {
+                y
+            }
+            let want_start = if first_idx > target_row { first_idx - target_row } else { 0 }
+            let clamped = std.num.min(want_start, max_scroll2)
+            a.scroll_up = max_scroll2 - clamped
+        }
+    }
+}
+
+fn skill_lines(a: App, w: u64) -> Vec<VLine> {
+    let out: Vec<VLine> = []
+    let base = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
+    let dim = freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE)
+    if a.skills_items.len() == 0 {
+        out.push(vl("  no skills found", dim))
+        out.push(vl("  put a skill in <workdir>/.agent/skills/<name>/SKILL.md (project)", dim))
+        out.push(vl("  or ~/.agent/skills/<name>/SKILL.md (global)", dim))
+        return out
+    }
+    let wrap_w = if w > 8 { w - 8 } else { 1 }
+    for s in a.skills_items {
+        let segs: Vec<Seg> = []
+        segs.push(Seg { text: "  ● ", style: freehand.fx.style(freehand.fx.ACCENT, terminal.ATTR_BOLD) })
+        segs.push(Seg { text: s.name.clone(), style: freehand.fx.style(freehand.fx.ACCENT, terminal.ATTR_BOLD) })
+        segs.push(Seg { text: "  ${s.path}", style: freehand.fx.style(freehand.fx.DIM, terminal.ATTR_DIM) })
+        out.push(VLine { segs: move segs })
+        let desc: str = if s.description.is_empty() { "(no description)" } else { s.description.clone() }
+        for line in wrap_text(desc, wrap_w) {
+            out.push(vl("      ${line}", dim))
+        }
+        if !s.model_invocation {
+            out.push(vl("      not offered to the model (disable-model-invocation)", freehand.fx.style(freehand.fx.WARN, terminal.ATTR_NONE)))
+        }
+        out.push(vl("", base))
+    }
+    out
+}
+
+fn paint_skills(mut g: terminal.Grid, a: App, conv_top: u64, conv_h: u64, w: u64) {
+    if conv_h < 4 { return }
+    let base = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
+    for y in conv_top..conv_top + conv_h {
+        terminal.clear_rect(mut g, terminal.rect(0, y, w, 1), base)
+    }
+    let tx = terminal.put_str(mut g, 1, conv_top, " ✦ skills", freehand.fx.style(freehand.fx.ACCENT, terminal.ATTR_BOLD))
+    let _ = terminal.put_str_clipped(mut g, tx, conv_top, w - tx - 1, "  ${a.skills_items.len()} found · ↑↓ scroll · Esc close", freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+    let lines = skill_lines(a, w)
+    let view_h = if conv_h > 2 { conv_h - 2 } else { 1 }
+    let total = lines.len()
+    let max_scroll = if total > view_h { total - view_h } else { 0 }
+    let scroll = std.num.min(a.skills_scroll, max_scroll)
+    let content_w = if w > 2 { w - 2 } else { 1 }
+    for i in 0..view_h {
+        let k = scroll + i
+        if k >= total { break }
+        let y = conv_top + 2 + i
+        let mut_x = 1
+        for seg in lines[k].segs {
+            if mut_x >= content_w + 1 { break }
+            let rem = content_w - (mut_x - 1)
+            mut_x = terminal.put_str_clipped(mut g, mut_x, y, rem, seg.text, seg.style)
+        }
+    }
+    if total > view_h {
+        let pos = "${scroll + 1}-${std.num.min(scroll + view_h, total)} of $total"
+        let _ = terminal.put_str_clipped(mut g, w - pos.len() - 2, conv_top, pos.len() + 1, pos, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_DIM))
+    }
+}
+
+fn paint_settings(mut g: terminal.Grid, a: App, conv_top: u64, conv_h: u64, w: u64) {
+    if conv_h < 4 { return }
+    let max_rows = std.num.min(SETTINGS_ROWS, if conv_h > 5 { conv_h - 3 } else { 1 })
+    let panel_h = max_rows + 1
+    let top = conv_top + conv_h - panel_h
+    let bg = freehand.fx.BAND
+    for y in top..conv_top + conv_h {
+        terminal.clear_rect(mut g, terminal.rect(0, y, w, 1), freehand.fx.style_bg(freehand.fx.TEXT, bg, terminal.ATTR_NONE))
+    }
+    let _ = terminal.put_str_clipped(mut g, 1, top, w - 2, "  settings · ↑↓ move · Enter toggle/cycle · Esc close", freehand.fx.style_bg(freehand.fx.DIM, bg, terminal.ATTR_NONE))
+    for i in 0..max_rows {
+        let k = i
+        let y = top + 1 + i
+        let is_sel = k == a.settings_index
+        if is_sel {
+            terminal.clear_rect(mut g, terminal.rect(0, y, w, 1), freehand.fx.style_bg(freehand.fx.TEXT, bg, terminal.ATTR_NONE))
+        }
+        let (val, on) = setting_value(a, k)
+        let marker: str = if is_sel { " ❯ " } else { "   " }
+        let label = setting_label(k)
+        let val_col = if on { freehand.fx.ACCENT } else { freehand.fx.DIM }
+        let lstyle = freehand.fx.style_bg(if is_sel { freehand.fx.ACCENT } else { freehand.fx.TEXT }, bg, if is_sel { terminal.ATTR_BOLD } else { terminal.ATTR_NONE })
+        let vx = if w > 34 { w - val.len() - 4 } else { 1 }
+        let lx = terminal.put_str_clipped(mut g, 1, y, if vx > 2 { vx - 1 } else { w - 2 }, "${marker}${label}", lstyle)
+        let _ = lx
+        if vx > 2 && w > val.len() + 3 {
+            let _ = terminal.put_str_clipped(mut g, vx, y, val.len() + 1, val, freehand.fx.style_bg(val_col, bg, terminal.ATTR_BOLD))
+        }
+    }
+}
+
+fn paint_resume(mut g: terminal.Grid, a: App, conv_top: u64, conv_h: u64, w: u64) {
+    if conv_h < 4 { return }
+    let base = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
+    for y in conv_top..conv_top + conv_h {
+        terminal.clear_rect(mut g, terminal.rect(0, y, w, 1), base)
+    }
+    let shown = resume_filtered(a)
+    let tx = terminal.put_str(mut g, 1, conv_top, " ✦ resume", freehand.fx.style(freehand.fx.ACCENT, terminal.ATTR_BOLD))
+    let hint = "${a.resume_items.len()} sessions · ↑↓ select · Enter resume · Esc cancel"
+    let _ = terminal.put_str_clipped(mut g, tx, conv_top, w - tx - 1, "  $hint", freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+    let list_top = conv_top + 2
+    let list_h = if conv_h > 2 { conv_h - 2 } else { 1 }
+    if shown.len() == 0 {
+        let msg = if a.resume_items.len() == 0 {
+            "  no earlier sessions yet"
+        } else {
+            "  no sessions match '${a.resume_filter}'"
+        }
+        let _ = terminal.put_str_clipped(mut g, 1, list_top, w - 2, msg, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+        return
+    }
+    let row_h: u64 = if list_h >= 4 { 2 } else { 1 }
+    let per = if row_h == 2 { list_h / 2 } else { list_h }
+    let sel = std.num.min(a.resume_index, shown.len() - 1)
+    let start = if sel >= per { sel + 1 - per } else { 0 }
+    for i in 0..per {
+        let k = start + i
+        if k >= shown.len() { break }
+        let s = a.resume_items[shown[k]]
+        let y = list_top + i * row_h
+        if y >= conv_top + conv_h { break }
+        let is_sel = k == sel
+        let marker: str = if is_sel { "  ❯ " } else { "    " }
+        let stl = if is_sel {
+            freehand.fx.style(freehand.fx.ACCENT, terminal.ATTR_BOLD)
+        } else {
+            freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
+        }
+        let model_txt: str = if s.model.is_empty() { "(no model)" } else { s.model.clone() }
+        let _ = terminal.put_str_clipped(mut g, 1, y, w - 2, "${marker}${s.id}  ·  ${s.when}  ·  $model_txt", stl)
+        if row_h == 2 && y + 1 < conv_top + conv_h {
+            let title_txt: str = if s.title.is_empty() { "(empty)" } else { s.title.clone() }
+            let _ = terminal.put_str_clipped(mut g, 1, y + 1, w - 2, "     ${title_txt}  ·  ${s.messages} msgs", freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+        }
+    }
+    if shown.len() > per {
+        let pos = "${start + 1}-${std.num.min(start + per, shown.len())} of ${shown.len()}"
+        let _ = terminal.put_str_clipped(mut g, w - pos.len() - 2, conv_top, pos.len() + 1, pos, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_DIM))
+    }
+}
+
+fn paint_picker(mut g: terminal.Grid, a: App, conv_top: u64, conv_h: u64, w: u64) {
+    if conv_h < 4 { return }
+    let shown = picker_filtered(a)
+    let max_rows = std.num.min(10, if conv_h > 5 { conv_h - 3 } else { 1 })
+    let list_rows = if shown.len() == 0 { 1 } else { std.num.min(shown.len(), max_rows) }
+    let panel_h = list_rows + 1
+    let top = conv_top + conv_h - panel_h
+    let bg = freehand.fx.BAND
+    for y in top..conv_top + conv_h {
+        terminal.clear_rect(mut g, terminal.rect(0, y, w, 1), freehand.fx.style_bg(freehand.fx.TEXT, bg, terminal.ATTR_NONE))
+    }
+    let title = if shown.len() == 0 {
+        "  no models match '${a.picker_filter}'"
+    } else {
+        "  select a model (${shown.len()}) · ${a.picker_filter}"
+    }
+    let _ = terminal.put_str_clipped(mut g, 1, top, w - 2, title, freehand.fx.style_bg(freehand.fx.DIM, bg, terminal.ATTR_NONE))
+    if shown.len() == 0 { return }
+    let sel = std.num.min(a.picker_index, shown.len() - 1)
+    let start = if sel >= list_rows { sel + 1 - list_rows } else { 0 }
+    for i in 0..list_rows {
+        let k = start + i
+        if k >= shown.len() { break }
+        let y = top + 1 + i
+        let is_sel = k == sel
+        if is_sel {
+            terminal.clear_rect(mut g, terminal.rect(0, y, w, 1), freehand.fx.style_bg(freehand.fx.TEXT, bg, terminal.ATTR_NONE))
+        }
+        let marker: str = if is_sel { " ❯ " } else { "   " }
+        let stl = if is_sel {
+            freehand.fx.style_bg(freehand.fx.ACCENT, bg, terminal.ATTR_BOLD)
+        } else {
+            freehand.fx.style_bg(freehand.fx.TEXT, bg, terminal.ATTR_NONE)
+        }
+        let _ = terminal.put_str_clipped(mut g, 1, y, w - 2, "${marker}${shown[k]}", stl)
+    }
+}
+
+fn menu_height(a: App) -> u64 {
+    let matches = slash_matches(a.input)
+    if a.modal != MODAL_NONE || matches.len() == 0 { return 0 }
+    let n = std.num.min(matches.len(), 8)
+    if matches.len() > 8 { n + 1 } else { n }
+}
+
+fn help_height(a: App, w: u64, h: u64) -> u64 {
+    if !a.help_open { return 0 }
+    let items = shortcuts().len()
+    let cols: u64 = if w >= 92 { 3 } else if w >= 60 { 2 } else { 1 }
+    let rows = (items + cols - 1) / cols
+    std.num.min(rows, if h > 14 { h / 2 } else { 4 })
+}
+
+pub fn paint(mut g: terminal.Grid, a: App, now_ns: u64) {
+    let w = g.cols
+    let h = g.rows
+    let base = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
+    terminal.clear_rect(mut g, terminal.rect(0, 0, w, h), base)
+    if w < 36 || h < 10 {
+        let _ = terminal.put_str_clipped(mut g, 1, 0, if w > 1 { w - 1 } else { 1 }, "fhb needs a bigger window", freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+        return
+    }
+
+    // Bottom block, from the bottom up: [menu | help | footer], rule, input, rule, [stage], [activity].
+    let menu_h = menu_height(a)
+    let help_h = help_height(a, w, h)
+    let below_h: u64 = if menu_h > 0 { menu_h } else if help_h > 0 { help_h } else { 1 }
+    let activity_rows: u64 = if a.busy {
+        if a.tool_cmd.len() > 0 { 2 } else { 1 }
+    } else {
+        0
+    }
+    let stage_rows: u64 = if a.slam is .Some(_) { freehand.fx.STAGE_ROWS } else { 0 }
+    let bottom_h = activity_rows + stage_rows + 1 + 1 + 1 + below_h
+    let conv_h = if h > bottom_h + 1 { h - bottom_h } else { 1 }
+    let content_w = if w > 2 { w - 2 } else { 1 }
+
+    // Transcript (banner + entries), scrolled from the bottom.
+    let lines = build_lines(a, content_w)
+    let total = lines.len()
+    let max_scroll = if total > conv_h { total - conv_h } else { 0 }
+    let scroll = std.num.min(a.scroll_up, max_scroll)
+    let start = if total > conv_h { total - conv_h - scroll } else { 0 }
+    for i in 0..conv_h {
+        let k = start + i
+        if k >= total { break }
+        let y = i
+        let mut_x = 1
+        for seg in lines[k].segs {
+            if mut_x >= content_w + 1 { break }
+            let rem = content_w - (mut_x - 1)
+            mut_x = terminal.put_str_clipped(mut g, mut_x, y, rem, seg.text, seg.style)
+        }
+    }
+
+    // Bottom block.
+    let mut_y = conv_h
+    if a.busy {
+        paint_activity(mut g, a, mut_y, w, now_ns)
+        mut_y += activity_rows
+    }
+    if a.slam is .Some(slam) {
+        paint_stage(mut g, a, slam, mut_y, w, now_ns)
+        mut_y += freehand.fx.STAGE_ROWS
+    }
+    paint_rule(mut g, 1, mut_y, w - 2)
+    mut_y += 1
+    paint_input(mut g, a, mut_y)
+    mut_y += 1
+    paint_rule(mut g, 1, mut_y, w - 2)
+    mut_y += 1
+    if menu_h > 0 {
+        let matches = slash_matches(a.input)
+        paint_menu(mut g, a, matches, mut_y, w)
+    } else if help_h > 0 {
+        paint_help(mut g, a, mut_y, w, help_h)
+    } else {
+        paint_footer(mut g, a, mut_y, w, now_ns)
+    }
+
+    // Model picker / settings overlay the bottom of the transcript.
+    if a.modal == MODAL_PICKER {
+        paint_picker(mut g, a, 0, conv_h, w)
+    } else if a.modal == MODAL_SETTINGS {
+        paint_settings(mut g, a, 0, conv_h, w)
+    } else if a.modal == MODAL_SKILLS {
+        paint_skills(mut g, a, 0, conv_h, w)
+    } else if a.modal == MODAL_RESUME {
+        paint_resume(mut g, a, 0, conv_h, w)
+    }
+}
+
+fn width_of(s: str) -> u64 { s.str_width() }
+
+fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += 1 }
+    n
+}
+
+fn mask(s: str) -> str {
+    let out = ""
+    for c in s.chars() { out.push("•") }
+    out
+}
+
+// ---- worker -------------------------------------------------------------------------------------- //
+
+struct Job {
+    kind: u8,
+    prompt: str,
+    session: str,
+    cfg_json: str,
+    key: str,
+    has_key: bool,
+    login: bool,
+}
+
+/// A long-lived, shareable job slot: the UI writes the next job in, and the forked worker reads
+/// it. One slot per job kind; the screen never runs two jobs at once.
+struct JobBox {
+    inner: std.sync.Shared<std.sync.Mutex<Job>>,
+}
+
+fn JobBox.new() -> JobBox {
+    JobBox { inner: std.sync.Shared.new_mutex<Job>(Job { kind: 0, prompt: "", session: "", cfg_json: "{}", key: "", has_key: false, login: false }) }
+}
+
+fn JobBox.set(box: JobBox, job: Job) {
+    std.sync.Shared.with_mutex<Job, ()>(box.inner, |mut j: Job| -> () {
+        j.kind = job.kind
+        j.prompt = job.prompt.clone()
+        j.session = job.session.clone()
+        j.cfg_json = job.cfg_json.clone()
+        j.key = job.key.clone()
+        j.has_key = job.has_key
+        j.login = job.login
+    })
+}
+
+fn JobBox.release(move b: JobBox) {
+    std.sync.Shared.release_mutex<Job>(move b.inner)
+}
+
+fn JobBox.get(box: JobBox) -> Job {
+    std.sync.Shared.with_mutex<Job, Job>(box.inner, |mut j: Job| -> Job {
+        Job {
+            kind: j.kind,
+            prompt: j.prompt.clone(),
+            session: j.session.clone(),
+            cfg_json: j.cfg_json.clone(),
+            key: j.key.clone(),
+            has_key: j.has_key,
+            login: j.login,
+        }
+    })
+}
+
+fn send_ev(sink: std.sync.Sink<freehand.events.Event>, kind: u8, text: str, extra: str) {
+    let _ = sink.try_send(freehand.events.Event { kind: kind, text: text.clone(), extra: extra.clone() })
+}
+
+/// One background job: a full agent turn (kind 1) or a model-list fetch (kind 2).
+fn worker_job(job: Job, sink: std.sync.Sink<freehand.events.Event>)
+    needs {
+        std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio,
+        http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+    }
+{
+    let kind = job.kind
+    let session = job.session.clone()
+    let cfg_json = job.cfg_json.clone()
+    let prompt = job.prompt.clone()
+    let cfg: freehand.config.Config = std.json.decode<freehand.config.Config>(cfg_json) catch {
+        std.json.Bad { .. } => {
+            send_ev(sink, EV_TURN_FAILED, "internal: bad job config", "")
+            return
+        },
+    }
+    let key: Option<str> = if job.has_key { Option<str>.Some(job.key.clone()) } else { Option<str>.None }
+    let fetch = freehand.fetch_config(cfg)
+    if kind == 2 {
+        let fault = ""
+        let full: Vec<freehand.provider.ModelInfo> = provide { http.ClientFetch(fetch) } {
+            try {
+                freehand.provider.list_models_full(cfg, key)?
+            } catch {
+                e => { fault = freehand.provider.explain(e); [] },
+            }
+        }
+        if fault.len() > 0 {
+            send_ev(sink, EV_MODELS_FAIL, fault, "")
+        } else {
+            let ids: Vec<str> = []
+            let ctxs: Vec<str> = []
+            for m in full {
+                ids.push(m.id.clone())
+                ctxs.push("${m.context}")
+            }
+            send_ev(sink, EV_MODELS, std.text.join(ids, "\n"), std.text.join(ctxs, "\n"))
+        }
+        return
+    }
+    let reporter = freehand.events.to_ui(move sink.share())
+    let outcome: std.Result<str, freehand.agent.Stop> = provide { http.ClientFetch(fetch), http.tls.Live } {
+        try freehand.agent.run(cfg, key, session, prompt, reporter)
+    }
+    freehand.events.Reporter.release(reporter)
+    match outcome {
+        .Ok(reply) => send_ev(sink, EV_TURN_DONE, reply, ""),
+        .Err(freehand.agent.Stop { message }) => send_ev(sink, EV_TURN_FAILED, message, ""),
+    }
+}
+
+// ---- persistence and job spawning ---------------------------------------------------------------- //
+
+fn save_configs(a: App) needs { std.sys.Fs, std.sys.Env } fails { freehand.agent.Stop } {
+    let session_path = "${a.session}/config.json"
+    freehand.config.save(session_path, freehand.config.without_secret(a.cfg)) catch {
+        std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot write $session_path" },
+    }
+    let global_path = freehand.global_config_path()
+    freehand.config.save(global_path, a.global) catch {
+        std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot write $global_path" },
+    }
+}
+
+/// One-line label for a tool call loaded from a transcript.
+fn tool_label(name: str, arguments: str) -> str {
+    let bytes = std.bytes.of_str(arguments)
+    let c = std.json.Cursor.new(bytes.view_of())
+    if name == "edit" {
+        let path = std.json.Cursor.opt_str(c, "path") catch { std.json.Bad { .. } => Option<str>.None } ?? ""
+        "✎ ${path}"
+    } else {
+        let cmd = std.json.Cursor.opt_str(c, "command") catch { std.json.Bad { .. } => Option<str>.None } ?? ""
+        "$ ${cmd}"
+    }
+}
+
+/// Loads an earlier session: its config, its transcript on screen, and makes it the last session.
+fn resume_session(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { freehand.agent.Stop } {
+    let cfg_path = "$dir/config.json"
+    let loaded = freehand.config.load(cfg_path) catch {
+        std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot read $cfg_path" },
+        std.Malformed { .. } => fail freehand.agent.Stop { message: "$cfg_path is not valid UTF-8" },
+        std.json.Bad { .. } => fail freehand.agent.Stop { message: "$cfg_path is not valid JSON" },
+    }
+    let msgs = freehand.sessions.transcript(dir)
+    // Older sessions stored the final reply only in result.md, not in transcript.json: put it back
+    // so the resumed transcript shows the answer and the next turn keeps it as context.
+    let answer = freehand.sessions.read_text_opt("$dir/result.md") ?? ""
+    if !answer.is_empty() {
+        let last = msgs.len() > 0 && msgs[msgs.len() - 1].role == "assistant" && (msgs[msgs.len() - 1].content.clone() ?? "") == answer
+        if !last {
+            msgs.push(freehand.wire.Msg { role: "assistant", content: .Some(answer.clone()) })
+            let encoded = std.json.encode(msgs.clone())
+            let repaired: bool = try {
+                std.sys.write_text("$dir/transcript.json", encoded)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !repaired { a.status = "resumed ${dir} (could not repair transcript)" }
+        }
+    }
+    a.session = dir.clone()
+    a.cfg = loaded
+    if a.cfg.api_key.is_empty() && !a.global.api_key.is_empty() {
+        a.cfg.api_key = a.global.api_key.clone()
+    }
+    if a.cfg.session_id.is_empty() {
+        a.cfg.session_id = "ses_${std.text.fmt_hex_u64(std.sys.Clock.now(), 16)}"
+    }
+    a.cfg = freehand.web.prepare(a.cfg)
+    a.cfg.context_extra = freehand.context.build(a.cfg)
+    a.entries.clear()
+    for m in msgs {
+        if m.role == "user" {
+            if m.content is .Some(t) && !t.trim().is_empty() {
+                let s = t.trim()
+                if !s.starts_with("[harness]") && !s.starts_with("[turn") {
+                    a.add(Kind.User, s, "")
+                }
+            }
+        } else if m.role == "assistant" {
+            if m.content is .Some(t) && !t.is_empty() {
+                a.add(Kind.Assistant, t, "")
+            }
+            if m.tool_calls is .Some(calls) {
+                for c in calls {
+                    let label = tool_label(c.function.name, c.function.arguments)
+                    a.add(Kind.Tool, "  ${label}", "")
+                }
+            }
+        } else if m.role == "tool" {
+            let t = m.content.clone() ?? ""
+            a.add(Kind.ToolOut, "↳ output", first_lines(t, 2))
+        }
+    }
+    a.scroll_up = 0
+    a.need_save = true
+    let recorded: bool = try {
+        std.sys.write_text("${freehand.home_root()}/last-session", dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    a.status = if recorded { "resumed ${dir}" } else { "resumed ${dir} (could not record last-session)" }
+    a.add(Kind.Info, "resumed session ${dir} · ${msgs.len()} messages", "")
+}
+
+fn new_session(mut a: App) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { freehand.agent.Stop } {
+    let fresh = "${freehand.home_root()}/sessions/s${std.sys.Clock.now()}"
+    std.sys.Fs.make_dir_all("$fresh/log/outputs") catch {
+        std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot create $fresh" },
+    }
+    a.session = fresh
+    a.cfg.session_id = "ses_${std.text.fmt_hex_u64(std.sys.Clock.now(), 16)}"
+    a.entries.clear()
+    a.add(Kind.Info, "new session ${a.session}", "")
+    a.need_save = true
+}
+
+fn job_cfg_json(a: App) -> str {
+    std.json.encode(a.cfg.clone())
+}
+
+// ---- the loop ------------------------------------------------------------------------------------ //
+
+pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Config, global_in: freehand.config.Config) -> u8
+    needs {
+        http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks,
+        terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+    }
+    fails { freehand.agent.Stop }
+{
+    let run_cfg = tui.RunConfig { alt_screen: true, mouse: true, kitty: true, probes: true, title: "fhb" }
+    let host = tui.open_host(run_cfg)
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        fail freehand.agent.Stop { message: "the interactive view needs a terminal" }
+    }
+    let ws = host.size()
+    let caps = terminal.caps_from_env()
+    let rt = tui.Runtime.new<u8>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, caps, run_cfg)
+    rt.note_host_size(ws)
+    let rx_ch: std.sync.Channel<freehand.events.Event> = std.sync.Channel.unbounded<freehand.events.Event>()
+    let sink = std.sync.Channel.sink<freehand.events.Event>(rx_ch)
+    let app = App.new(session_in, cfg_in, global_in)
+    app.cols = ws.ws_col.to_u64()
+    app.rows = ws.ws_row.to_u64()
+    let buf: [u8; 512] = [0; 512]
+    let events: Vec<terminal.Event> = Vec.with_capacity<terminal.Event>(32)
+    let handles = Vec.new_linear<std.tasks.Task<u8, std.tasks.NoError>>()
+    let turn_box = JobBox.new()
+    let fetch_box = JobBox.new()
+    let quit = false
+    let dirty = true
+    let status_shown = ""
+    let status_ns: u64 = 0
+    scope {
+        while !quit && host.is_tty() {
+            loop {
+                match rx_ch.try_recv() {
+                    .Ok(ev) => { app.on_worker(ev, host.now()); dirty = true },
+                    .Err(_) => break,
+                }
+            }
+            if app.quit { quit = true; break }
+            if app.need_save {
+                match (try save_configs(app)) {
+                    .Ok(_) => {},
+                    .Err(freehand.agent.Stop { message }) => {
+                        app.add(Kind.Error, message, "")
+                        app.status = "could not save the config"
+                    },
+                }
+                app.need_save = false
+            }
+            if app.need_skills {
+                app.need_skills = false
+                app.skills_items = freehand.skills.load(app.cfg.workdir)
+                app.skills_scroll = 0
+                app.modal = MODAL_SKILLS
+                dirty = true
+            }
+            if app.need_resume {
+                app.need_resume = false
+                let query = app.resume_query.clone()
+                app.resume_query = ""
+                let all = freehand.sessions.list()
+                let items: Vec<freehand.sessions.Session> = []
+                for s in all {
+                    if s.dir != app.session { items.push(s.clone()) }
+                }
+                if query.is_empty() {
+                    app.resume_items = items
+                    app.resume_index = 0
+                    app.resume_filter = ""
+                    app.modal = MODAL_RESUME
+                } else {
+                    match freehand.sessions.find(items, query) {
+                        .Some(s) => { app.resume_target = Option<str>.Some(s.dir.clone()) },
+                        .None => { app.status = "no session matches '$query'" },
+                    }
+                }
+                dirty = true
+            }
+            if app.resume_target is .Some(dir) {
+                let target = dir.clone()
+                app.resume_target = Option<str>.None
+                match (try resume_session(mut app, target)) {
+                    .Ok(_) => {},
+                    .Err(freehand.agent.Stop { message }) => {
+                        app.add(Kind.Error, message, "")
+                        app.status = "could not resume the session"
+                    },
+                }
+                dirty = true
+            }
+            if app.need_new_session {
+                match (try new_session(mut app)) {
+                    .Ok(_) => {},
+                    .Err(freehand.agent.Stop { message }) => {
+                        app.add(Kind.Error, message, "")
+                        app.status = "could not start a new session"
+                    },
+                }
+                app.need_new_session = false
+                dirty = true
+            }
+            if app.need_fetch {
+                app.need_fetch = false
+                app.fetching = true
+                app.started_ns = std.sys.Clock.now()
+                let key = freehand.api_key(app.cfg)
+                let has_key = key is .Some(_)
+                let key_val: str = key.clone() ?? ""
+                fetch_box.set(Job {
+                    kind: 2,
+                    prompt: "",
+                    session: app.session.clone(),
+                    cfg_json: job_cfg_json(app),
+                    key: key_val.clone(),
+                    has_key: has_key,
+                    login: app.login_pending,
+                })
+                let t = fork {
+                    worker_job(fetch_box.get(), sink)
+                    0u8
+                }
+                handles.push_linear(move t)
+                dirty = true
+            }
+            if app.pending_prompt is .Some(prompt) {
+                let p = prompt.clone()
+                app.pending_prompt = Option<str>.None
+                app.started_ns = std.sys.Clock.now()
+                app.cfg = freehand.web.prepare(app.cfg)
+                app.cfg.context_extra = freehand.context.build(app.cfg)
+                let key = freehand.api_key(app.cfg)
+                let has_key = key is .Some(_)
+                let key_val: str = key.clone() ?? ""
+                turn_box.set(Job {
+                    kind: 1,
+                    prompt: p,
+                    session: app.session.clone(),
+                    cfg_json: job_cfg_json(app),
+                    key: key_val.clone(),
+                    has_key: has_key,
+                    login: false,
+                })
+                let t = fork {
+                    worker_job(turn_box.get(), sink)
+                    0u8
+                }
+                handles.push_linear(move t)
+                dirty = true
+            }
+            // A flash message ("settings saved", "model set to …") fades after a few seconds.
+            let tnow = host.now()
+            if app.status != status_shown {
+                status_shown = app.status.clone()
+                status_ns = tnow
+            } else if !app.status.is_empty() && !app.busy && tnow > status_ns + 4_000_000_000 {
+                app.status = ""
+                status_shown = ""
+                dirty = true
+            }
+            // Retire a finished slam animation.
+            if app.slam is .Some(slam) {
+                if slam.done(host.now()) { app.slam = Option<freehand.fx.Slam>.None; dirty = true }
+            }
+            let slam_live = app.slam is .Some(_)
+            if rt.modes.want != 0u8 {
+                if !host.apply(mut rt.modes) { break }
+            }
+            if dirty || app.busy || slam_live {
+                let now = host.now()
+                let _ = rt.render_with_canvas(now, |mut v| {
+                    v.col(.fill()) { v => v.canvas("fhb") }
+                }, |_d: tui.engine.Decl, _l: tui.engine.Laid, mut g: terminal.Grid| -> () {
+                    paint(mut g, app, now)
+                })
+                if !rt.flush(mut host) { break }
+                dirty = false
+            }
+            let now2 = host.now()
+            let tick_dl: u64 = if slam_live {
+                now2 + 16_000_000
+            } else if app.busy {
+                now2 + 33_000_000
+            } else if !app.status.is_empty() {
+                now2 + 100_000_000
+            } else {
+                0
+            }
+            let kd = rt.keys.deadline
+            let deadline: u64 = if kd != 0 && (tick_dl == 0 || kd < tick_dl) { kd } else { tick_dl }
+            host.sync_input_deadline(kd)
+            let got = host.read(deadline, mut buf)
+            if got < 0 { break }
+            if got > 0 {
+                let is_report = host.last_read_was_report()
+                let slice: [u8] = buf[0..got.to_u64()]
+                events.clear()
+                rt.step_host_bytes(slice, is_report, host.now(), mut events)
+            } else {
+                events.clear()
+                rt.step_host_bytes(b"", false, host.now(), mut events)
+            }
+            host.sync_input_deadline(rt.keys.deadline)
+            for i in 0..events.len() {
+                let ev = events[i]
+                let paste: str = match ev {
+                    terminal.Event.Paste { span } => std.bytes.to_str(rt.rx.view_span(span)) ?? "",
+                    _ => "",
+                }
+                let _ = rt.route_event(ev)
+                if ev is terminal.Event.Resize { .. } {
+                    app.cols = rt.cols.to_u64()
+                    app.rows = rt.rows.to_u64()
+                    continue
+                }
+                let _ = app.on_key(ev, paste, host.now())
+                dirty = true
+                if app.quit { quit = true; break }
+            }
+        }
+        Vec.drain_with<std.tasks.Task<u8, std.tasks.NoError>>(move handles) { move t =>
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+    }
+    turn_box.release()
+    fetch_box.release()
+    std.sync.Sink.release(move sink)
+    let _ = std.sync.Channel.into_vec(move rx_ch)
+    let _ = terminal.Host.close(move host)
+    0
+}
+
+// ---- tests --------------------------------------------------------------------------------------- //
+
+test "markdown renders bold, code, headings, bullets and code fences as styled segments" {
+    let base = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
+    let segs = md_inline("**bold** and `code` and *it*", base)
+    let mut_saw_bold = false
+    let mut_saw_code = false
+    for sg in segs {
+        if sg.text == "bold" && terminal.attr_has(sg.style.attr, terminal.ATTR_BOLD) { mut_saw_bold = true }
+        if sg.text == "code" && sg.style.fg == freehand.fx.col(freehand.fx.CODE) { mut_saw_code = true }
+    }
+    assert mut_saw_bold && mut_saw_code
+    let lines = md_lines("# Title\n- item\n```\nlet x = 1\n```\nafter", 40)
+    let joined = ""
+    let mut_code_line = false
+    for l in lines {
+        let mut_t = ""
+        for sg in l.segs { mut_t.push(sg.text) }
+        if mut_t.contains("let x = 1") { mut_code_line = true }
+        if mut_t.contains("item") { assert mut_t.contains("• ") }
+        if mut_t.contains("Title") { assert !mut_t.contains("#") }
+        joined.push(mut_t)
+    }
+    assert mut_code_line
+    assert !joined.contains("```")
+}
+
+test "kfmt shortens token counts" {
+    assert kfmt(512) == "512"
+    assert kfmt(48_200) == "48.2K"
+    assert kfmt(1_200_000) == "1.2M"
+}
+
+test "? opens and closes the shortcut sheet on an empty input" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    let q = terminal.Event.Key { code: 63u32, mods: 0, kind: terminal.KEY_PRESS }
+    let _ = a.on_key(q, "", 0)
+    assert a.help_open
+    let _ = a.on_key(q, "", 0)
+    assert !a.help_open
+    let _ = a.on_key(q, "", 0)
+    assert a.help_open
+    let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS }
+    let _ = a.on_key(esc, "", 1_000_000_000)
+    assert !a.help_open
+    assert !a.quit
+}
+
+test "parse_slash splits command and argument" {
+    let (c1, a1) = parse_slash("/login opencode-go")
+    assert c1 == "/login"
+    assert a1 == "opencode-go"
+    let (c2, a2) = parse_slash("/models")
+    assert c2 == "/models"
+    assert a2 == ""
+    let (c3, a3) = parse_slash("/model   glm-5.4  ")
+    assert c3 == "/model"
+    assert a3 == "glm-5.4"
+}
+
+test "insert, backspace and delete keep UTF-8 boundaries" {
+    let (s1, c1) = insert_at("hllo", 1, "e")
+    assert s1 == "hello" && c1 == 2
+    let (s2, c2) = backspace_at("hello", 2)
+    assert s2 == "hllo" && c2 == 1
+    let (s3, c3) = delete_at("hello", 1)
+    assert s3 == "hllo" && c3 == 1
+    // multi-byte: "é" is two bytes
+    let (s4, c4) = insert_at("aé", 3, "b")
+    assert s4 == "aéb" && c4 == 4
+    let (s5, c5) = backspace_at("aéb", 4)
+    assert s5 == "aé" && c5 == 3
+    let (s6, c6) = backspace_at("aé", 3)
+    assert s6 == "a" && c6 == 1
+    assert prev_boundary("aé", 3) == 1
+    assert next_boundary("aé", 1) == 3
+}
+
+test "wrap_text breaks long lines and keeps short ones" {
+    let lines = wrap_text("hello world this is a longer line", 12)
+    assert lines.len() >= 3
+    for l in lines {
+        assert width_of(l) <= 12
+    }
+    let short = wrap_text("hi\nthere", 20)
+    assert short.len() == 2
+    assert short[0] == "hi" && short[1] == "there"
+}
+
+test "slash menu matches commands, exact match first" {
+    let all = slash_matches("/")
+    assert all.len() == 13
+    let lo = slash_matches("/lo")
+    assert lo == ["/login", "/logout"]
+    let mo = slash_matches("/model")
+    assert mo == ["/model"]
+    assert slash_matches("/models").len() == 0
+    assert slash_matches("hello").len() == 0
+    assert slash_matches("/login opencode-go").len() == 0
+}
+
+test "settings modal toggles showing thinking blocks and plugins" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    a.insert_paste("/settings")
+    let _ = a.on_key(terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, "", 0)
+    assert a.modal == MODAL_SETTINGS
+    // row 0: show thinking blocks -> off
+    let _ = a.on_key(terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, "", 0)
+    assert !a.cfg.show_thinking && !a.global.show_thinking
+    assert a.need_save
+    // row 3: edit plugin off (row 1 prompt, 2 bash, 3 edit)
+    for _ in 0..3 {
+        let _ = a.on_key(terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0, kind: terminal.KEY_PRESS }, "", 0)
+    }
+    let _ = a.on_key(terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, "", 0)
+    assert !freehand.plugins.enabled(a.cfg, "edit")
+    assert freehand.plugins.enabled(a.cfg, "bash")
+    let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS }
+    let _ = a.on_key(esc, "", 1_000_000_000)
+    assert a.modal == MODAL_NONE
+    assert a.status == "settings saved"
+}
+
+test "reasoning slash command and Shift+Tab cycle the effort" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    a.insert_paste("/reasoning low")
+    let _ = a.on_key(terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, "", 0)
+    assert a.cfg.reasoning_effort == "low" && a.global.reasoning_effort == "low"
+    a.insert_paste("/reasoning")
+    let _ = a.on_key(terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, "", 0)
+    assert a.cfg.reasoning_effort == "medium"
+    let stab = terminal.Event.Key { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }
+    let _ = a.on_key(stab, "", 0)
+    assert a.cfg.reasoning_effort == "high"
+    let _ = a.on_key(stab, "", 0)
+    assert a.cfg.reasoning_effort == "max"
+    let _ = a.on_key(stab, "", 0)
+    assert a.cfg.reasoning_effort == "low"
+    a.insert_paste("/reasoning bogus")
+    let _ = a.on_key(terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, "", 0)
+    assert a.cfg.reasoning_effort == "low"
+    assert a.status.contains("must be low, medium, high or max")
+}
+
+test "thinking entries collapse, expand on click, and hide when show_thinking is off" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    a.add(Kind.Thinking, "secret thought", "")
+    let collapsed = build_lines(a, 60)
+    let mut_has_text = false
+    let mut_has_summary = false
+    for l in collapsed {
+        for sg in l.segs {
+            if sg.text.contains("secret thought") { mut_has_text = true }
+            if sg.text.contains("click to expand") { mut_has_summary = true }
+        }
+    }
+    assert !mut_has_text && mut_has_summary
+    // clicking the thinking line expands it
+    let mut_clicked = false
+    for row in 0..16u32 {
+        let ev = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: row, mods: 0 }
+        let _ = a.on_key(ev, "", 0)
+        if a.entries[0].expanded { mut_clicked = true; break }
+    }
+    assert mut_clicked
+    let expanded = build_lines(a, 60)
+    let mut_found = false
+    for l in expanded {
+        for sg in l.segs { if sg.text.contains("secret thought") { mut_found = true } }
+    }
+    assert mut_found
+    // a second click collapses it again
+    for row in 0..16u32 {
+        let ev = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: row, mods: 0 }
+        let _ = a.on_key(ev, "", 0)
+        if !a.entries[0].expanded { break }
+    }
+    assert !a.entries[0].expanded
+    a.cfg.show_thinking = false
+    let hidden = build_lines(a, 60)
+    let mut_found2 = false
+    for l in hidden {
+        for sg in l.segs { if sg.text.contains("secret thought") || sg.text.contains("Thinking") { mut_found2 = true } }
+    }
+    assert !mut_found2
+}
+
+test "bare modifier key presses are ignored" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    let shift = terminal.Event.Key { code: 57441, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }
+    let _ = a.on_key(shift, "", 0)
+    assert a.input == ""
+    assert a.cfg.reasoning_effort == "high"
+}
+
+test "Esc twice within two seconds quits, once clears the input" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    a.insert_paste("/models")
+    let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS }
+    let act1 = a.on_key(esc, "", 1_000_000_000)
+    assert act1 is Act.Stay
+    assert !a.quit
+    assert a.input == ""
+    assert a.status == ESC_HINT
+    let act2 = a.on_key(esc, "", 1_500_000_000)
+    assert act2 is Act.Quit
+    assert a.quit
+    // too late: the first Esc expired, so the second only arms again
+    let b = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    let _ = b.on_key(esc, "", 1_000_000_000)
+    let _ = b.on_key(esc, "", 5_000_000_000)
+    assert !b.quit
+    assert b.status == ESC_HINT
+}
+
+test "model picker filters and chooses with Enter" {
+    let a = App.new("/tmp/s", freehand.config.Config { model: "old", ..freehand.config.Config {} }, freehand.config.Config {})
+    a.picker_items = ["deepseek-v4.1-flash", "glm-5.4", "kimi-k3"]
+    a.modal = MODAL_PICKER
+    a.insert_paste("deep")
+    let shown = picker_filtered(a)
+    assert shown.len() == 1 && shown[0] == "deepseek-v4.1-flash"
+    let act = a.on_key(terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, "", 0)
+    assert act is Act.Stay
+    assert a.modal == MODAL_NONE
+    assert a.cfg.model == "deepseek-v4.1-flash"
+    assert a.global.model == "deepseek-v4.1-flash"
+    assert a.need_save
+}
+
+test "Up/Down and the mouse wheel scroll, but Up/Down move the slash menu when it is open" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    let up = terminal.Event.Key { code: terminal.KEY_UP, mods: 0, kind: terminal.KEY_PRESS }
+    let down = terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0, kind: terminal.KEY_PRESS }
+    let _ = a.on_key(up, "", 0)
+    let _ = a.on_key(up, "", 0)
+    assert a.scroll_up == 2
+    let _ = a.on_key(down, "", 0)
+    assert a.scroll_up == 1
+    let _ = a.on_key(terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 0, row: 0, mods: 0 }, "", 0)
+    assert a.scroll_up == 4
+    let _ = a.on_key(terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 0, row: 0, mods: 0 }, "", 0)
+    assert a.scroll_up == 1
+    // with "/" typed the menu is open: Up/Down move the selection instead of scrolling
+    a.insert_paste("/")
+    let _ = a.on_key(down, "", 0)
+    assert a.menu_index == 1
+    assert a.scroll_up == 1
+    let _ = a.on_key(terminal.Event.Key { code: terminal.KEY_TAB, mods: 0, kind: terminal.KEY_PRESS }, "", 0)
+    assert a.input == "/logout "
+}
+
+test "login modal applies the preset and stores the key in memory" {
+    let a = App.new("/tmp/s", freehand.config.Config { provider: "openai-chat", api_base: "http://x/v1", ..freehand.config.Config {} }, freehand.config.Config {})
+    a.insert_paste("/login")
+    let act = a.on_key(terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, "", 0)
+    assert act is Act.Stay
+    assert a.modal == MODAL_KEY
+    // paste the key, then Enter
+    a.insert_paste("oc_sk_test")
+    let act2 = a.on_key(terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, "", 0)
+    assert act2 is Act.Stay
+    assert a.modal == MODAL_NONE
+    assert a.cfg.api_key == "oc_sk_test"
+    assert a.global.api_key == "oc_sk_test"
+    assert a.need_save
+    assert a.need_fetch
+    assert a.login_pending
+    assert a.busy
+}
+
+test "stream deltas build a live thinking block and assistant message, then collapse" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    a.on_worker(freehand.events.Event { kind: freehand.events.THINK_DELTA, text: "part one ", extra: "" }, 0)
+    a.on_worker(freehand.events.Event { kind: freehand.events.THINK_DELTA, text: "part two", extra: "" }, 0)
+    assert a.entries.len() == 1
+    assert a.entries[0].kind is Kind.Thinking && a.entries[0].streaming && a.entries[0].expanded
+    assert a.entries[0].text == "part one part two"
+    let live = build_lines(a, 60)
+    let mut_seen = false
+    for l in live {
+        for sg in l.segs { if sg.text.contains("part one part two") { mut_seen = true } }
+    }
+    assert mut_seen
+    a.on_worker(freehand.events.Event { kind: freehand.events.TEXT_DELTA, text: "hello ", extra: "" }, 0)
+    assert !a.entries[0].streaming && !a.entries[0].expanded
+    a.on_worker(freehand.events.Event { kind: freehand.events.TEXT_DELTA, text: "world", extra: "" }, 0)
+    assert a.entries.len() == 2
+    assert a.entries[1].kind is Kind.Assistant && a.entries[1].streaming && a.entries[1].text == "hello world"
+    // the final event carrying the same reply does not add it twice
+    a.on_worker(freehand.events.Event { kind: EV_TURN_DONE, text: "hello world", extra: "" }, 0)
+    assert a.entries.len() == 2
+    assert !a.entries[1].streaming
+    assert !a.busy
+}
+
+test "resume modal filters, moves and picks a session" {
+    let a = App.new("/tmp/current", freehand.config.Config {}, freehand.config.Config {})
+    a.resume_items = [
+        freehand.sessions.Session { dir: "/x/s1", id: "s1", title: "old question alpha", model: "m1", when: "1m ago", messages: 2, updated: 2 },
+        freehand.sessions.Session { dir: "/x/s2", id: "s2", title: "other chat", model: "m2", when: "2m ago", messages: 4, updated: 1 },
+    ]
+    a.modal = MODAL_RESUME
+    let down = terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0, kind: terminal.KEY_PRESS }
+    let _ = a.on_key(down, "", 0)
+    assert a.resume_index == 1
+    // typing filters the list and resets the selection
+    a.insert_paste("alpha")
+    assert a.resume_filter == "alpha"
+    assert a.resume_index == 0
+    let shown = resume_filtered(a)
+    assert shown.len() == 1 && shown[0] == 0
+    let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }
+    let _ = a.on_key(enter, "", 0)
+    assert a.modal == MODAL_NONE
+    assert a.resume_target == .Some("/x/s1")
+    assert a.resume_filter == ""
+}

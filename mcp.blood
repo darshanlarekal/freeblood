@@ -1,0 +1,547 @@
+namespace freehand.mcp
+
+// MCP servers, reached from the command line: `fhb mcp list`, `fhb mcp tools <server>`,
+// `fhb mcp call <server> <tool> '<json arguments>'`. A session with MCP servers configured is told
+// their names and these commands in its context, so the model lists a server's tools when it wants
+// them and calls one through bash; no tool schema sits in the context until asked for.
+//
+// Servers live under "mcp_servers" in config.json:
+//   {"mcp_servers": {"files": {"command": "npx", "args": ["-y", "some-mcp-server"],
+//                              "env": {"TOKEN": "${MY_TOKEN}"}},
+//                    "docs": {"url": "https://example.com/mcp",
+//                             "headers": {"Authorization": "Bearer ${DOCS_TOKEN}"}}}}
+// A server with "command" is started per call and spoken to over stdin/stdout (JSON-RPC lines);
+// one with "url" is called over HTTP (streamable HTTP: one POST per message, JSON or SSE reply).
+// ${NAME} in env and headers is taken from the environment.
+
+pub const PROTOCOL: str = "2025-06-18"
+
+@derive(std.Json)
+pub struct Server {
+    pub name: str,
+    @std.Json(omit_empty: true)
+    pub command: str = "",
+    @std.Json(omit_empty: true)
+    pub args: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub env: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub url: str = "",
+    @std.Json(omit_empty: true)
+    pub headers: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub cwd: str = "",
+}
+
+pub struct Error {
+    pub message: str,
+}
+
+pub struct ToolInfo {
+    pub name: str,
+    pub description: str,
+}
+
+pub fn quote(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+    std.bytes.Bytes.to_str(b) ?? "\"\""
+}
+
+fn next_boundary(s: str, i: u64) -> u64 {
+    let b: [u8] = s
+    let len = s.len()
+    let start = if i < len { i + 1 } else { len }
+    loop (p: u64 = start) {
+        if p >= len { break len }
+        if (b[p] & 0xC0) != 0x80 { break p }
+        continue(p + 1)
+    }
+}
+
+/// `${NAME}` from the environment; a name that is not set becomes empty.
+pub fn expand(text: str) -> str needs { std.sys.Env } {
+    let out = ""
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        if i + 1 < n && text.byte(i) == '$' && text.byte(i + 1) == '{' {
+            let close = text.find_from("}", i + 2) catch { std.NotFound { .. } => n }
+            if close < n {
+                let name: view str = text[i + 2..close]
+                let val = std.sys.Env.var("$name") ?? ""
+                out.push(val)
+                i = close + 1
+                continue
+            }
+        }
+        let nb = next_boundary(text, i)
+        out.push(text[i..nb])
+        i = nb
+    }
+    out
+}
+
+pub fn find(cfg: freehand.config.Config, name: str) -> Option<Server> {
+    for s in cfg.mcp_servers {
+        if s.name == name { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn describe(s: Server) -> str {
+    if !s.url.is_empty() { return s.url.clone() }
+    let parts: Vec<str> = [s.command.clone()]
+    for a in s.args { parts.push(a.clone()) }
+    std.text.join(parts, " ")
+}
+
+/// The `<mcp>` block for the model's context; empty when no servers are configured.
+pub fn note(cfg: freehand.config.Config) -> str {
+    let rows = ""
+    let count: u64 = 0
+    for s in cfg.mcp_servers {
+        if s.command.is_empty() && s.url.is_empty() { continue }
+        if count > 0 { rows.push("\n") }
+        rows.push("- ${s.name}: ${describe(s)}")
+        count += 1
+    }
+    if count == 0 { return "" }
+    let cmd = if cfg.self_cmd.is_empty() { "fhb" } else { cfg.self_cmd.clone() }
+    "<mcp>\nMCP servers you can use through the bash tool:\n${rows}\nList a server's tools with `${cmd} mcp tools <name>`, and call one with `${cmd} mcp call <name> <tool> '<json arguments>'`.\n</mcp>"
+}
+
+// ---- JSON reply helpers -------------------------------------------------------------------------- //
+
+fn json_id_and_reply(text: str) -> Option<(u64, bool)> {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let idc = std.json.Cursor.opt_field(c, "id") catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    match idc {
+        .Some(ic) => {
+            let rid = std.json.Cursor.as_u64(ic) catch { std.json.Bad { .. } => return Option<(u64, bool)>.None }
+            let has_result = std.json.Cursor.opt_field(c, "result") catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+            let has_error = std.json.Cursor.opt_field(c, "error") catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+            if has_result is .Some(_) || has_error is .Some(_) {
+                Option<(u64, bool)>.Some((rid, has_error is .Some(_)))
+            } else {
+                Option<(u64, bool)>.None
+            }
+        },
+        .None => Option<(u64, bool)>.None,
+    }
+}
+
+/// The reply message with id `wanted` inside a body that is one JSON message or an SSE stream.
+fn pick_reply(body: str, wanted: u64) -> Option<str> {
+    let trimmed = body.trim()
+    if trimmed.starts_with("{") {
+        match json_id_and_reply(trimmed) {
+            .Some((rid, _)) => if rid == wanted { return .Some(trimmed.clone()) },
+            .None => {},
+        }
+        return .None
+    }
+    let data = ""
+    for raw in body.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("data:") {
+            let rest = line[5..].trim()
+            if !data.is_empty() { data.push("\n") }
+            data.push(rest)
+        } else if line.is_empty() && !data.is_empty() {
+            match json_id_and_reply(data) {
+                .Some((rid, _)) => if rid == wanted { return .Some(data.clone()) },
+                .None => {},
+            }
+            data = ""
+        }
+    }
+    if !data.is_empty() {
+        match json_id_and_reply(data) {
+            .Some((rid, _)) => if rid == wanted { return .Some(data.clone()) },
+            .None => {},
+        }
+    }
+    .None
+}
+
+fn error_message(reply: str) -> Option<str> {
+    let bytes = std.bytes.of_str(reply)
+    let c = std.json.Cursor.new(bytes.view_of())
+    match std.json.Cursor.opt_field(c, "error") catch { std.json.Bad { .. } => Option<std.json.Cursor>.None } {
+        .Some(e) => {
+            let msg = std.json.Cursor.opt_str(e, "message") catch { std.json.Bad { .. } => Option<str>.None } ?? "MCP error"
+            Option<str>.Some(msg)
+        },
+        .None => Option<str>.None,
+    }
+}
+
+fn parse_tools(reply: str) -> std.Result<Vec<ToolInfo>, Error> {
+    let bytes = std.bytes.of_str(reply)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        let result = std.json.Cursor.field(c, "result")?
+        let tools_c = std.json.Cursor.field(result, "tools")?
+        let it = tools_c
+        let out: Vec<ToolInfo> = []
+        loop {
+            let step = std.json.Cursor.next_elem(mut it)?
+            let .Some(t) = step else { break }
+            let name = std.json.Cursor.opt_str(t, "name")? ?? ""
+            let desc = std.json.Cursor.opt_str(t, "description")? ?? ""
+            if !name.is_empty() { out.push(ToolInfo { name: name, description: desc }) }
+        }
+        std.Result<Vec<ToolInfo>, Error>.Ok(move out)
+    } catch {
+        std.json.Bad { .. } => std.Result<Vec<ToolInfo>, Error>.Err(Error { message: "malformed tools/list response from the MCP server" }),
+    }
+}
+
+fn parse_call(reply: str) -> std.Result<str, Error> {
+    let bytes = std.bytes.of_str(reply)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        let result = std.json.Cursor.field(c, "result")?
+        let is_err = std.json.Cursor.bool_or(result, "isError", false)?
+        let out = ""
+        match std.json.Cursor.opt_field(result, "content")? {
+            .Some(content) => {
+                let it = content
+                loop {
+                    let step = std.json.Cursor.next_elem(mut it)?
+                    let .Some(item) = step else { break }
+                    let kind = std.json.Cursor.opt_str(item, "type")? ?? ""
+                    if kind == "text" {
+                        let t = std.json.Cursor.opt_str(item, "text")? ?? ""
+                        if !out.is_empty() { out.push("\n") }
+                        out.push(t)
+                    } else {
+                        if !out.is_empty() { out.push("\n") }
+                        out.push("[${kind} content]")
+                    }
+                }
+            },
+            .None => {},
+        }
+        let text = if is_err && !out.starts_with("[error]") { "[error] ${out}" } else { out }
+        std.Result<str, Error>.Ok(text)
+    } catch {
+        std.json.Bad { .. } => std.Result<str, Error>.Err(Error { message: "malformed tools/call response from the MCP server" }),
+    }
+}
+
+// ---- stdio transport ----------------------------------------------------------------------------- //
+
+struct Stdio {
+    child: std.sys.PipeChild,
+    buf: std.bytes.Bytes,
+    next_id: u64,
+    program: str,
+}
+
+fn open_stdio(spec: Server) -> std.Result<Stdio, Error> needs { std.sys.Process, std.sys.Env } {
+    let cmd = if spec.env.len() > 0 {
+        let c = std.sys.command("env")
+        for kv in spec.env { std.sys.arg(mut c, expand(kv)) }
+        std.sys.arg(mut c, spec.command)
+        for a in spec.args { std.sys.arg(mut c, a) }
+        c
+    } else {
+        let c = std.sys.command(spec.command)
+        for a in spec.args { std.sys.arg(mut c, a) }
+        c
+    }
+    if !spec.cwd.is_empty() { std.sys.in_dir(mut cmd, spec.cwd) }
+    let spawned = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { kind, .. } => return std.Result<Stdio, Error>.Err(Error {
+            message: "could not start MCP server '${spec.name}' (${spec.command}): $kind",
+        }),
+    }
+    std.Result<Stdio, Error>.Ok(Stdio { child: spawned, buf: std.bytes.Bytes.new(), next_id: 0, program: spec.command.clone() })
+}
+
+fn Stdio.close(move s: Stdio) needs { std.sys.Process } {
+    std.sys.PipeChild.close_stdin(mut s.child)
+    std.sys.PipeChild.abort(move s.child)
+}
+
+fn Stdio.read_line(mut s: Stdio, timeout_ns: u64) -> std.Result<str, Error> needs { std.sys.Process } {
+    loop {
+        let view = s.buf.view_of()
+        let idx = std.bytes.find(view, 0, view.len(), b"\n")
+        if idx < view.len() {
+            let line = std.bytes.to_str(view[0..idx]) ?? ""
+            let rest = std.bytes.Bytes.new()
+            if idx + 1 < view.len() { rest.push_bytes(view[idx + 1..]) }
+            s.buf = rest
+            return std.Result<str, Error>.Ok(line)
+        }
+        let chunk = std.bytes.Bytes.new()
+        let got = std.sys.PipeChild.read_within(mut s.child, mut chunk, timeout_ns) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut {
+                    return std.Result<str, Error>.Err(Error { message: "no answer from MCP server ${s.program} in time" })
+                }
+                return std.Result<str, Error>.Err(Error { message: "MCP server ${s.program} read failed: $kind" })
+            },
+        }
+        if got == 0 {
+            return std.Result<str, Error>.Err(Error { message: "MCP server ${s.program} closed its output" })
+        }
+        s.buf.push_bytes(chunk.view_of())
+    }
+}
+
+fn Stdio.write_line(mut s: Stdio, text: str) -> std.Result<bool, Error> needs { std.sys.Process } {
+    let line = "${text}\n"
+    std.sys.PipeChild.write_all(mut s.child, line) catch {
+        std.sys.IoError { kind, .. } => return std.Result<bool, Error>.Err(Error { message: "could not write to MCP server ${s.program}: $kind" }),
+    }
+    std.Result<bool, Error>.Ok(true)
+}
+
+fn Stdio.request(mut s: Stdio, method: str, params: str, timeout_ns: u64) -> std.Result<str, Error> needs { std.sys.Process } {
+    s.next_id += 1
+    let id = s.next_id
+    let m = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":"
+    m.push(quote(method))
+    if !params.is_empty() { m.push(",\"params\":"); m.push(params) }
+    m.push("}")
+    match s.write_line(m) {
+        .Ok(_) => {},
+        .Err(e) => return std.Result<str, Error>.Err(e),
+    }
+    loop {
+        let line = match s.read_line(timeout_ns) {
+            .Ok(l) => l,
+            .Err(e) => return std.Result<str, Error>.Err(e),
+        }
+        match json_id_and_reply(line) {
+            .Some((rid, has_error)) => {
+                if rid == id {
+                    if has_error {
+                        let msg = error_message(line) ?? "MCP error"
+                        return std.Result<str, Error>.Err(Error { message: msg })
+                    }
+                    return std.Result<str, Error>.Ok(line)
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+fn Stdio.initialize(mut s: Stdio, timeout_ns: u64) -> std.Result<bool, Error> needs { std.sys.Process } {
+    let params = "{\"protocolVersion\":\"${PROTOCOL}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"freeblood\",\"version\":\"0.1.0\"}}"
+    match s.request("initialize", params, timeout_ns) {
+        .Ok(_) => {},
+        .Err(e) => return std.Result<bool, Error>.Err(e),
+    }
+    match s.write_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") {
+        .Ok(_) => std.Result<bool, Error>.Ok(true),
+        .Err(e) => std.Result<bool, Error>.Err(e),
+    }
+}
+
+fn stdio_list_tools(spec: Server, timeout_ns: u64) -> std.Result<Vec<ToolInfo>, Error> needs { std.sys.Process, std.sys.Env } {
+    let s = match open_stdio(spec) {
+        .Ok(v) => v,
+        .Err(e) => return std.Result<Vec<ToolInfo>, Error>.Err(e),
+    }
+    match s.initialize(timeout_ns) {
+        .Ok(_) => {},
+        .Err(e) => { s.close(); return std.Result<Vec<ToolInfo>, Error>.Err(e) },
+    }
+    let reply = match s.request("tools/list", "", timeout_ns) {
+        .Ok(r) => r,
+        .Err(e) => { s.close(); return std.Result<Vec<ToolInfo>, Error>.Err(e) },
+    }
+    let outcome = parse_tools(reply)
+    s.close()
+    outcome
+}
+
+fn stdio_call_tool(spec: Server, tool: str, args_json: str, timeout_ns: u64) -> std.Result<str, Error> needs { std.sys.Process, std.sys.Env } {
+    let s = match open_stdio(spec) {
+        .Ok(v) => v,
+        .Err(e) => return std.Result<str, Error>.Err(e),
+    }
+    match s.initialize(timeout_ns) {
+        .Ok(_) => {},
+        .Err(e) => { s.close(); return std.Result<str, Error>.Err(e) },
+    }
+    let params = "{\"name\":${quote(tool)},\"arguments\":${args_json}}"
+    let reply = match s.request("tools/call", params, timeout_ns) {
+        .Ok(r) => r,
+        .Err(e) => { s.close(); return std.Result<str, Error>.Err(e) },
+    }
+    let outcome = parse_call(reply)
+    s.close()
+    outcome
+}
+
+// ---- HTTP transport ------------------------------------------------------------------------------ //
+
+fn timeout_ms(timeout_ns: u64) -> u64 {
+    let ms = timeout_ns / 1_000_000
+    if ms < 1000 { 1000 } else { ms }
+}
+
+fn http_post(spec: Server, body: str, session: str, timeout_ns: u64) -> std.Result<(str, str), Error> needs { http.Client, std.sys.Env } {
+    let ms = timeout_ms(timeout_ns)
+    let req = http.ClientRequest.post(spec.url)
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: ms, total_ms: ms, idle_ms: ms })
+    let out = req.with_header("Accept", "application/json, text/event-stream") catch {
+        _ => return std.Result<(str, str), Error>.Err(Error { message: "invalid MCP header" }),
+    }
+    for h in spec.headers {
+        let idx = h.find(":") catch { std.NotFound { .. } => h.len() }
+        if idx >= h.len() { continue }
+        let name = expand(h[0..idx].trim())
+        let value = expand(h[idx + 1..].trim())
+        out = out.with_header(name, value) catch {
+            _ => return std.Result<(str, str), Error>.Err(Error { message: "invalid MCP header: ${h}" }),
+        }
+    }
+    if !session.is_empty() {
+        out = out.with_header("Mcp-Session-Id", session) catch {
+            _ => return std.Result<(str, str), Error>.Err(Error { message: "invalid session id header" }),
+        }
+    }
+    let resp = http.Client.execute(out) catch {
+        http.ClientError.Response { status, body: err_body, .. } => {
+            let snippet = std.bytes.to_str(err_body.view_of()) ?? ""
+            let cut = snippet.floor_char_boundary(std.num.min(snippet.len(), 300))
+            return std.Result<(str, str), Error>.Err(Error { message: "MCP server answered HTTP $status: ${snippet[0..cut]}" })
+        },
+        http.ClientError.Request { kind, .. } => return std.Result<(str, str), Error>.Err(Error { message: "could not reach MCP server ${spec.url}: $kind" }),
+    }
+    if resp.status >= 400 {
+        let snippet = std.bytes.to_str(resp.body.view_of()) ?? ""
+        let cut = snippet.floor_char_boundary(std.num.min(snippet.len(), 300))
+        return std.Result<(str, str), Error>.Err(Error { message: "MCP server answered HTTP ${resp.status}: ${snippet[0..cut]}" })
+    }
+    let new_session: str = match resp.headers.get("Mcp-Session-Id") {
+        .Some(v) => v.clone(),
+        .None => session.clone(),
+    }
+    let text = std.bytes.to_str(resp.body.view_of()) ?? ""
+    std.Result<(str, str), Error>.Ok((text, new_session))
+}
+
+fn http_initialize(spec: Server, timeout_ns: u64) -> std.Result<str, Error> needs { http.Client, std.sys.Env } {
+    let params = "{\"protocolVersion\":\"${PROTOCOL}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"freeblood\",\"version\":\"0.1.0\"}}"
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":${params}}"
+    let (text, session) = match http_post(spec, body, "", timeout_ns) {
+        .Ok(v) => v,
+        .Err(e) => return std.Result<str, Error>.Err(e),
+    }
+    match pick_reply(text, 1) {
+        .Some(reply) => {
+            match error_message(reply) {
+                .Some(msg) => return std.Result<str, Error>.Err(Error { message: msg }),
+                .None => {},
+            }
+        },
+        .None => return std.Result<str, Error>.Err(Error { message: "MCP server's initialize reply was missing" }),
+    }
+    let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    match http_post(spec, note, session, timeout_ns) {
+        .Ok(_) => {},
+        .Err(e) => return std.Result<str, Error>.Err(e),
+    }
+    std.Result<str, Error>.Ok(session)
+}
+
+fn http_list_tools(spec: Server, timeout_ns: u64) -> std.Result<Vec<ToolInfo>, Error> needs { http.Client, std.sys.Env } {
+    let session = match http_initialize(spec, timeout_ns) {
+        .Ok(s) => s,
+        .Err(e) => return std.Result<Vec<ToolInfo>, Error>.Err(e),
+    }
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
+    let (text, _) = match http_post(spec, body, session, timeout_ns) {
+        .Ok(v) => v,
+        .Err(e) => return std.Result<Vec<ToolInfo>, Error>.Err(e),
+    }
+    match pick_reply(text, 2) {
+        .Some(reply) => {
+            match error_message(reply) {
+                .Some(msg) => return std.Result<Vec<ToolInfo>, Error>.Err(Error { message: msg }),
+                .None => {},
+            }
+            parse_tools(reply)
+        },
+        .None => std.Result<Vec<ToolInfo>, Error>.Err(Error { message: "MCP server's tools/list reply was missing" }),
+    }
+}
+
+fn http_call_tool(spec: Server, tool: str, args_json: str, timeout_ns: u64) -> std.Result<str, Error> needs { http.Client, std.sys.Env } {
+    let session = match http_initialize(spec, timeout_ns) {
+        .Ok(s) => s,
+        .Err(e) => return std.Result<str, Error>.Err(e),
+    }
+    let params = "{\"name\":${quote(tool)},\"arguments\":${args_json}}"
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":${params}}"
+    let (text, _) = match http_post(spec, body, session, timeout_ns) {
+        .Ok(v) => v,
+        .Err(e) => return std.Result<str, Error>.Err(e),
+    }
+    match pick_reply(text, 2) {
+        .Some(reply) => {
+            match error_message(reply) {
+                .Some(msg) => return std.Result<str, Error>.Err(Error { message: msg }),
+                .None => {},
+            }
+            parse_call(reply)
+        },
+        .None => std.Result<str, Error>.Err(Error { message: "MCP server's tools/call reply was missing" }),
+    }
+}
+
+// ---- public API ---------------------------------------------------------------------------------- //
+
+pub fn list_tools(spec: Server, timeout_ns: u64) -> std.Result<Vec<ToolInfo>, Error> needs { std.sys.Process, std.sys.Env, http.Client } {
+    if !spec.url.is_empty() {
+        http_list_tools(spec, timeout_ns)
+    } else {
+        stdio_list_tools(spec, timeout_ns)
+    }
+}
+
+pub fn call_tool(spec: Server, tool: str, args_json: str, timeout_ns: u64) -> std.Result<str, Error> needs { std.sys.Process, std.sys.Env, http.Client } {
+    if !spec.url.is_empty() {
+        http_call_tool(spec, tool, args_json, timeout_ns)
+    } else {
+        stdio_call_tool(spec, tool, args_json, timeout_ns)
+    }
+}
+
+test "expand reads environment variables" {
+    provide { std.sys.SystemEnv } {
+        let a = expand("plain")
+        assert a == "plain"
+        let b = expand(r"x${NOT_SET_VAR_XYZ}y")
+        assert b == "xy"
+    }
+}
+
+test "pick_reply finds the matching id in JSON and SSE bodies" {
+    let json = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}"
+    assert pick_reply(json, 2) is .Some(_)
+    assert pick_reply(json, 9) is .None
+    let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n\n"
+    let got = pick_reply(sse, 2)
+    assert got is .Some(r) && r.contains("\"ok\":true")
+}
+
+test "parse_tools and parse_call read MCP results" {
+    let t = parse_tools("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"read_file\",\"description\":\"Read a file\"},{\"name\":\"list\"}]}}")
+    assert t is .Ok(tools) && tools.len() == 2 && tools[0].name == "read_file" && tools[1].description == ""
+    let c = parse_call("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hello\"},{\"type\":\"text\",\"text\":\"world\"}]}}")
+    assert c is .Ok(text) && text == "hello\nworld"
+    let e = parse_call("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"boom\"}],\"isError\":true}}")
+    assert e is .Ok(etext) && etext == "[error] boom"
+}

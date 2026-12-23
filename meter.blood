@@ -1,0 +1,96 @@
+namespace freehand.meter
+
+/// Token counts reported by one model call.
+@derive(Copy)
+pub struct Usage {
+    pub prompt_tokens: u64 = 0,
+    pub completion_tokens: u64 = 0,
+    pub cached_tokens: u64 = 0,
+    /// What the provider says the call cost (OpenCode Console reports it in `usage.cost`).
+    pub cost_usd: Option<f64> = Option.None,
+}
+
+/// The running totals shown to the model after every turn.
+@derive(Copy)
+pub struct Totals {
+    pub turns: u64 = 0,
+    pub calls: u64 = 0,
+    pub bash_calls: u64 = 0,
+    pub prompt_tokens: u64 = 0,
+    pub completion_tokens: u64 = 0,
+    pub cached_tokens: u64 = 0,
+    pub cost_usd: f64 = 0.0,
+}
+
+/// Adds one call's usage to the totals. A provider-reported cost wins; otherwise the tokens are
+/// priced at the configured per-million-token rates.
+pub fn Totals.record(mut t: Totals, u: Usage, cost_in_per_mtok: f64, cost_out_per_mtok: f64) {
+    t.prompt_tokens += u.prompt_tokens
+    t.completion_tokens += u.completion_tokens
+    t.cached_tokens += u.cached_tokens
+    if u.cost_usd is .Some(reported) {
+        t.cost_usd += reported
+    } else if cost_in_per_mtok > 0.0 || cost_out_per_mtok > 0.0 {
+        let cost = (u.prompt_tokens.to_f64() * cost_in_per_mtok
+            + u.completion_tokens.to_f64() * cost_out_per_mtok) / 1_000_000.0
+        t.cost_usd += cost
+    }
+}
+
+/// Dollars with four decimals, padded without a float formatter.
+pub fn fmt_cost(c: f64) -> str {
+    let units = (c * 10_000.0 + 0.5).to_u64()
+    let whole = units / 10_000
+    let frac = units % 10_000
+    let frac_s = if frac < 10 {
+        "000$frac"
+    } else if frac < 100 {
+        "00$frac"
+    } else if frac < 1_000 {
+        "0$frac"
+    } else {
+        "$frac"
+    }
+    "$$${whole}.$frac_s"
+}
+
+/// The one line appended after every turn: turn, context size, tokens, cost and elapsed time.
+pub fn status_line(t: Totals, last_context_tokens: u64, elapsed_ms: u64) -> str {
+    let total = t.prompt_tokens + t.completion_tokens
+    let secs = elapsed_ms / 1_000
+    let cost = if t.cost_usd > 0.0 { " · cost ${fmt_cost(t.cost_usd)}" } else { "" }
+    let cached = if t.cached_tokens > 0 { " (${t.cached_tokens} cached)" } else { "" }
+    "[turn ${t.turns} · context ${last_context_tokens} tok · tokens $total$cached · bash ${t.bash_calls}$cost · ${secs}s]"
+}
+
+test "record accumulates and prices tokens" {
+    let t = Totals {}
+    t.record(Usage { prompt_tokens: 1_000, completion_tokens: 500 }, 2.0, 10.0)
+    assert t.prompt_tokens == 1_000
+    assert t.completion_tokens == 500
+    assert fmt_cost(t.cost_usd) == "$0.0070"
+}
+
+test "a provider-reported cost wins over the configured rates" {
+    let t = Totals {}
+    t.record(Usage { prompt_tokens: 1_000, completion_tokens: 500, cost_usd: .Some(0.0012) }, 2.0, 10.0)
+    assert fmt_cost(t.cost_usd) == "$0.0012"
+    assert status_line(t, 100, 1_000).contains("cost $0.0012")
+}
+
+test "fmt_cost pads to four decimals" {
+    assert fmt_cost(0.0) == "$0.0000"
+    assert fmt_cost(0.0001) == "$0.0001"
+    assert fmt_cost(0.05) == "$0.0500"
+    assert fmt_cost(1.23456) == "$1.2346"
+    assert fmt_cost(12.5) == "$12.5000"
+}
+
+test "status_line carries the turn, context and tokens" {
+    let t = Totals {}
+    t.turns = 2
+    t.bash_calls = 1
+    t.record(Usage { prompt_tokens: 300, completion_tokens: 70 }, 0.0, 0.0)
+    let line = status_line(t, 250, 12_300)
+    assert line == "[turn 2 · context 250 tok · tokens 370 · bash 1 · 12s]"
+}
