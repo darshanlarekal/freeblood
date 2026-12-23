@@ -23,6 +23,17 @@ BLOOD_CPU=generic blood test      # workaround for the 0.0.19 dev-mode link bug 
 blood build -o fhb                # -> ./fhb (~2.4 MB)
 ```
 
+## Repository layout
+
+```text
+src/main.blood        CLI entry: flags, login, mcp/skills/web commands, headless run
+src/core/             agent loop, config, events, plugins, prompt, meter, sessions, context, wire types
+src/providers/        provider presets and clients (OpenAI-compatible chat + Anthropic Messages, SSE)
+src/tools/            bash, edit, web (web_search + web_fetch), mcp, skills
+src/tui/              full-screen TUI (screen.blood) and palette/animations (fx.blood)
+docs/                 free web search provider research
+```
+
 ## Usage
 
 Log in once — the provider and its key are stored in the global config, and no environment
@@ -158,7 +169,7 @@ Same settings from the CLI: `--hide-thinking`, `--reasoning-effort low|medium|hi
 
 ### Plugins and the edit tool
 
-Everything the harness composes is a toggleable plugin (`plugins.blood`): **prompt** (system
+Everything the harness composes is a toggleable plugin (`src/core/plugins.blood`): **prompt** (system
 prompt), **bash** (the bash tool), **edit** (a second tool), **skills** (the skills catalogue),
 **mcp** (the MCP servers note), **web** (the `web_search` and `web_fetch` tools), **meter**
 (status note). Disable any in `/settings`, `--plugins`, or `config.json`; the request then carries
