@@ -4282,7 +4282,8 @@ fn new_session(mut a: App) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fail
     std.sys.Fs.make_dir_all("$fresh/log/outputs") catch {
         std.sys.IoError { .. } => fail freehand.agent.Stop { message: "cannot create $fresh" },
     }
-    a.session = fresh
+    a.session = fresh.clone()
+    let _ok: bool = try { std.sys.write_text("${freehand.home_root()}/last-session", fresh)?; true } catch { std.sys.IoError { .. } => false }
     a.cfg.session_id = "ses_${std.text.fmt_hex_u64(std.sys.Clock.now(), 16)}"
     a.entries.clear()
     a.pastes.clear()
@@ -4306,6 +4307,69 @@ fn new_session(mut a: App) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fail
 
 fn job_cfg_json(a: App) -> str {
     std.json.encode(a.cfg.clone())
+}
+
+fn ansi_fg(hex: u32) -> str {
+    let r = (hex >> 16) & 255
+    let g = (hex >> 8) & 255
+    let b = hex & 255
+    "\x1b[38;2;${r};${g};${b}m"
+}
+
+/// One row of a 5-row block letter for the quit card.
+fn glyph_row(ch: str, row: u64) -> str {
+    if ch == "F" {
+        if row == 0 { "█████" } else if row == 2 { "████ " } else if row == 4 { "█    " } else { "█    " }
+    } else if ch == "R" {
+        if row == 0 { "████ " } else if row == 1 { "█   █" } else if row == 2 { "████ " } else if row == 3 { "█  █ " } else { "█   █" }
+    } else if ch == "E" {
+        if row == 0 { "█████" } else if row == 2 { "████ " } else if row == 4 { "█████" } else { "█    " }
+    } else if ch == "B" {
+        if row == 0 { "████ " } else if row == 1 { "█   █" } else if row == 2 { "████ " } else if row == 3 { "█   █" } else { "████ " }
+    } else if ch == "L" {
+        if row == 4 { "█████" } else { "█    " }
+    } else if ch == "O" {
+        if row == 0 { " ███ " } else if row == 4 { " ███ " } else { "█   █" }
+    } else if ch == "D" {
+        if row == 0 { "████ " } else if row == 4 { "████ " } else if row == 1 { "█   █" } else if row == 3 { "█   █" } else { "█   █" }
+    } else { "     " }
+}
+
+/// Prints the OpenCode-style session card after leaving the TUI.
+fn print_exit_card(a: App, elapsed_secs: f64) needs { std.sys.Stdio } {
+    let out = "\n"
+    let word = "FREEBLOOD"
+    let cols = freehand.fx.SPECTRUM
+    for row in 0..5 {
+        out.push("  ")
+        for i in 0..word.len() {
+            let ch = word[i..i + 1]
+            let colour = cols[(i + row + 2) % 8]
+            out.push(ansi_fg(colour))
+            out.push(glyph_row(ch, row))
+            out.push(" ")
+        }
+        out.push("\x1b[0m\n")
+    }
+    out.push("\n  \x1b[1mFreeblood\x1b[0m  v${VERSION}  \x1b[2m· Give the model a freeblood!\x1b[0m\n\n")
+    out.push("  \x1b[2mSession\x1b[0m\n")
+    out.push("  \x1b[2mContinue\x1b[0m  \x1b[1mfhb -c\x1b[0m\n")
+    out.push("            \x1b[2mfhb --session ${a.session}\x1b[0m\n")
+    if !a.cfg.session_id.is_empty() {
+        out.push("  \x1b[2mSession ID\x1b[0m  ${a.cfg.session_id}\n")
+    }
+    out.push("  \x1b[2mModel\x1b[0m     ${a.cfg.provider}/${a.cfg.model}\n")
+    if a.context_tokens > 0 || !a.cost_text.is_empty() {
+        let cost = if a.cost_text.is_empty() { "" } else { " · ${a.cost_text}" }
+        out.push("  \x1b[2mContext\x1b[0m   ${fmt_num(a.context_tokens)} tokens${cost}\n")
+    }
+    out.push("  \x1b[2mTime\x1b[0m      ${duration(elapsed_secs)} · ${a.total_turns} turns · ${a.total_bash} tool runs\n\n")
+    let _ok: bool = try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
 }
 
 /// Which terminal multiplexer is hosting us, for OSC 52 clipboard passthrough.
@@ -4341,6 +4405,7 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
     let rx_ch: std.sync.Channel<freehand.events.Event> = std.sync.Channel.unbounded<freehand.events.Event>()
     let sink = std.sync.Channel.sink<freehand.events.Event>(rx_ch)
     let app = App.new(session_in, cfg_in, global_in)
+    let run_started_ns = host.now()
     app.cols = ws.ws_col.to_u64()
     app.rows = ws.ws_row.to_u64()
     let hist_raw = freehand.sessions.read_text_opt("${freehand.home_root()}/history") ?? ""
@@ -4706,7 +4771,9 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
     fetch_box.release()
     std.sync.Sink.release(move sink)
     let _ = std.sync.Channel.into_vec(move rx_ch)
+    let elapsed_secs = (host.now() - run_started_ns).to_f64() / 1_000_000_000.0
     let _ = terminal.Host.close(move host)
+    print_exit_card(app, elapsed_secs)
     0
 }
 

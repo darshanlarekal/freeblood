@@ -175,7 +175,9 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   about four seconds and the footer returns to the model line. While busy a pen spinner
   (`◜◠◝◞◡◟`) appears for model-list fetches.
 - **Quitting:** Esc once clears the input and arms quit; Esc again within 2 s exits (Ctrl-C and
-  Ctrl-D on an empty line also exit). Mouse wheel, ↑/↓, PgUp/PgDn scroll the transcript.
+  Ctrl-D on an empty line also exit). On quit the TUI prints a session card with the Freeblood
+  block logo, `Continue  fhb -c`, `fhb --session <path>`, session id, model, context/cost and
+  elapsed time/turns/tool runs. Mouse wheel, ↑/↓, PgUp/PgDn scroll the transcript.
 - **Async:** model turns run in a forked worker; the screen stays live (spinner, animations,
   scrolling) and progress (assistant text, tool start/end, meter, context edits) arrives over a
   channel. Slash commands are handled on the UI thread.
