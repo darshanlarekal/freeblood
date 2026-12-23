@@ -31,7 +31,8 @@ src/core/             agent loop, config, events, plugins, prompt, meter, sessio
 src/providers/        provider presets and clients (OpenAI-compatible chat + Anthropic Messages, SSE)
 src/tools/            bash, edit, web (web_search + web_fetch), mcp, skills
 src/tui/              full-screen TUI (screen.blood) and palette/animations (fx.blood)
-docs/                 free web search provider research
+skills/freeblood/     built-in harness skill (also embedded and listed by the skills loader)
+docs/                 freehand.md harness guide + free web search provider research
 ```
 
 ## Usage
@@ -92,6 +93,9 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   markers: headings with a coloured bar (blood red / amber / green), gold numbered-list
   markers, accent bullets, blue code on a dark band, fenced code with a `│` bar and accent
   quote bars.
+- **Links:** markdown links and `↗ URL` web_fetch lines are OSC 8 hyperlinks (underlined);
+  hover underlines them in supporting terminals (kitty/ghostty/wezterm/foot) and
+  **Ctrl+Click** opens the URL in your browser.
 - **Activity line** while the model works: a breathing dot (`●`, 2.6 s pulse), what it is doing
   with a band of light sweeping along the words (shimmer, ~9 letters/s), elapsed seconds, and the
   running command with its own clock (`│ $ cmd · 3s`).
@@ -111,7 +115,11 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   clears chips too. A final reply is shown once (only interim text before a tool call is echoed
   early).
 - **Command menu:** typing `/` pops matching commands with descriptions above the input;
-  `❯` marks the selection, ↑/↓ move, Tab completes, Enter runs, Esc clears.
+  `❯` marks the selection, ↑/↓ and the mouse wheel move it, Tab completes, Enter runs, Esc
+  clears.
+- **`@` file completion:** typing `@` opens a menu of project files under `workdir` (bounded
+  walk skipping build dirs, basename matches first); keep typing to filter, ↑/↓ / wheel move,
+  Tab or Enter inserts `@path `.
 - **`?` shortcut sheet:** press `?` on an empty input for the key list — aligned columns on a
   dark band with keys in accent bold, descriptions in grey and `│` separators; Esc closes.
 - **Streaming replies:** model turns stream over SSE (OpenAI-compatible `stream: true` with
@@ -153,8 +161,8 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
 - **Async:** model turns run in a forked worker; the screen stays live (spinner, animations,
   scrolling) and progress (assistant text, tool start/end, meter, context edits) arrives over a
   channel. Slash commands are handled on the UI thread.
-- **Slash commands:** `/login [provider]` (masked key modal, fetches models, picks a default and
-  its context window), `/logout`, `/model` (filterable picker: type to filter, ↑/↓ move, Enter
+- **Slash commands:** `/login [provider]` (provider picker with filter, then masked key modal,
+  fetches models, picks a default and its context window), `/logout`, `/model` (filterable picker: type to filter, ↑/↓ move, Enter
   chooses and saves it for this session and new ones; `/model NAME` switches directly; `/models`
   is accepted as an alias), `/settings` (thinking on/off, reasoning effort, plugin toggles),
   `/skills` (list skills found locally and globally), `/mcp` (list MCP servers),
@@ -162,7 +170,8 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   context-window usage bar, last-call cache hit, cumulative input/output/cached tokens and cost,
   plus an estimated breakdown of the next request by system prompt, skills catalogue, MCP note,
   tool schemas, user messages, assistant replies, tool calls, tool results and harness notes),
-  `/copy [last|all|thinking]`, `/select` (mouse selection mode), `/new`, `/help`, `/quit`.
+  `/copy [last|all|thinking]`, `/select` (mouse selection mode), `/plugins [name [on|off]]`
+  (opens settings on the plugin rows, or toggles a plugin directly), `/new`, `/help`, `/quit`.
 - Anything not starting with `/` is sent to the model as the next message of the same session.
 - `fhb "task"` or a piped prompt stays headless; only a terminal with no prompt opens the TUI.
 
@@ -222,7 +231,9 @@ out of the model's context).
 Project skills override global ones of the same name. The model is told about them in a
 `<skills>` block appended to its system message — name, description and the SKILL.md path — and
 reads the file with `bash`/`edit` when the task matches. `fhb skills` (or `/skills` in the TUI)
-lists what was found; `plugin: skills` off hides the block.
+lists what was found; `plugin: skills` off hides the block. A built-in `freeblood` skill (harness guide, materialized
+under `$FHB_HOME/builtin-skills/freeblood/SKILL.md`) is always listed last unless you define your
+own skill with that name; the full harness guide is also in [`docs/freehand.md`](docs/freehand.md).
 
 ### MCP servers
 

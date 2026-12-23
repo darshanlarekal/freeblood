@@ -18,6 +18,7 @@ const MODAL_SETTINGS: u8 = 3
 const MODAL_SKILLS: u8 = 4
 const MODAL_RESUME: u8 = 5
 const MODAL_SESSION: u8 = 6
+const MODAL_PROVIDERS: u8 = 7
 const KEY_F2: u32 = 57365
 const ESC_QUIT_NS: u64 = 2_000_000_000
 const ESC_HINT: str = "press Esc again to quit"
@@ -100,6 +101,9 @@ pub struct App {
     picker_index: u64 = 0,
     picker_filter: str = "",
     picker_after_fetch: bool = false,
+    provider_items: Vec<str> = [],
+    provider_index: u64 = 0,
+    provider_filter: str = "",
     esc_ns: u64 = 0,
     menu_index: u64 = 0,
     settings_index: u64 = 0,
@@ -124,6 +128,10 @@ pub struct App {
     total_calls: u64 = 0,
     total_bash: u64 = 0,
     pastes: Vec<PasteItem> = [],
+    files: Vec<str> = [],
+    files_loaded: bool = false,
+    need_files: bool = false,
+    file_index: u64 = 0,
     copy_pending: Option<str> = Option.None,
     select_mode: bool = false,
     need_mouse_sync: bool = false,
@@ -480,7 +488,20 @@ fn slash(mut a: App, line: str) -> Act {
         return Act.Stay
     }
     if cmd == "/login" {
-        let provider: str = if arg.is_empty() { a.cfg.provider.clone() } else { arg.clone() }
+        if arg.is_empty() {
+            let all: Vec<str> = []
+            for part in freehand.presets.names().split(",") {
+                let t = part.trim()
+                if !t.is_empty() { all.push(t.clone()) }
+            }
+            a.provider_items = move all
+            a.provider_index = 0
+            a.provider_filter = ""
+            a.modal = MODAL_PROVIDERS
+            a.status = ""
+            return Act.Stay
+        }
+        let provider = arg.clone()
         match freehand.presets.lookup(provider) {
             .Some(p) => {
                 a.modal = MODAL_KEY
@@ -490,6 +511,40 @@ fn slash(mut a: App, line: str) -> Act {
                 a.status = "paste the API key for $provider (hidden) · Enter keeps the saved key · Esc cancels"
             },
             .None => { a.status = "unknown provider '$provider'; known: ${freehand.presets.names()}" },
+        }
+        return Act.Stay
+    }
+    if cmd == "/plugins" {
+        let name = ""
+        let want = ""
+        for part in arg.split(" ") {
+            let t = part.trim()
+            if t.is_empty() { continue }
+            if name.is_empty() { name = t.clone() } else if want.is_empty() { want = t.clone() }
+        }
+        if name.is_empty() {
+            a.modal = MODAL_SETTINGS
+            a.settings_index = 1
+            a.status = ""
+            return Act.Stay
+        }
+        let valid = for i in 0..freehand.plugins.ALL.len() {
+            if freehand.plugins.ALL[i] == name { break true }
+        } else { false }
+        if !valid {
+            let names = ""
+            for i in 0..freehand.plugins.ALL.len() {
+                if i > 0 { names.push(", ") }
+                names.push(freehand.plugins.ALL[i])
+            }
+            a.status = "unknown plugin '$name'; known: $names"
+        } else {
+            let on = if want == "on" { true } else if want == "off" { false } else { !freehand.plugins.enabled(a.cfg, name) }
+            freehand.plugins.set(mut a.cfg, name, on)
+            freehand.plugins.set(mut a.global, name, on)
+            a.need_save = true
+            let state = if on { "on" } else { "off" }
+            a.status = "plugin $name $state"
         }
         return Act.Stay
     }
@@ -540,7 +595,7 @@ fn slash(mut a: App, line: str) -> Act {
 pub fn slash_matches(input: str) -> Vec<str> {
     let out: Vec<str> = []
     if !input.starts_with("/") || input.contains(" ") { return out }
-    let all = ["/login", "/logout", "/model", "/reasoning", "/session", "/settings", "/skills", "/mcp", "/resume", "/new", "/copy", "/select", "/help", "/quit", "/exit"]
+    let all = ["/login", "/logout", "/model", "/reasoning", "/session", "/settings", "/plugins", "/skills", "/mcp", "/resume", "/new", "/copy", "/select", "/help", "/quit", "/exit"]
     for c in all { if c == input { out.push(c.clone()) } }
     for c in all { if c != input && c.starts_with(input) { out.push(c.clone()) } }
     out
@@ -557,6 +612,23 @@ pub fn resume_filtered(a: App) -> Vec<u64> {
         }
     }
     out
+}
+
+/// Providers matching the login picker's filter text.
+pub fn provider_filtered(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    let q = std.text.lower(a.provider_filter.trim())
+    for p in a.provider_items {
+        if q.is_empty() || std.text.lower(p).contains(q) { out.push(p.clone()) }
+    }
+    out
+}
+
+fn provider_desc(name: str) -> str {
+    match freehand.presets.lookup(name) {
+        .Some(p) => "${p.api_style} · ${p.api_base}",
+        .None => "",
+    }
 }
 
 /// The models the picker shows for the current filter text.
@@ -577,6 +649,74 @@ fn clear_esc_hint(mut a: App) {
 }
 
 /// Inserts pasted text into the active input (newlines flattened to spaces).
+/// Start index of an `@...` file token ending at the cursor, or -1.
+fn at_token_start(input: str, cursor: u64) -> i64 {
+    let i = std.num.min(cursor, input.len())
+    while i > 0 {
+        let prev = prev_boundary(input, i)
+        let b = input.byte(prev)
+        if b == 32 || b == 9 || b == 10 { break }
+        if b == 64 { return prev.to_i64() }
+        i = prev
+    }
+    -1i64
+}
+
+/// Files matching the `@query` token at the cursor.
+fn file_matches(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = at_token_start(a.input, a.cursor)
+    if start < 0 { return out }
+    let s = start.to_u64()
+    let end = std.num.min(a.cursor, a.input.len())
+    let query = a.input[s + 1..end].trim()
+    let qlow = std.text.lower(query)
+    let other: Vec<str> = []
+    for f in a.files {
+        if qlow.is_empty() || std.text.lower(f).contains(qlow) {
+            let slash = f.rfind("/") catch { std.NotFound { .. } => f.len() }
+            let base: view str = if slash < f.len() { f[slash + 1..] } else { f }
+            if qlow.is_empty() || std.text.lower(base).contains(qlow) {
+                out.push(f.clone())
+            } else {
+                other.push(f.clone())
+            }
+        }
+    }
+    for f in other { out.push(f.clone()) }
+    out
+}
+
+fn skip_walk_dir(name: str) -> bool {
+    name == "node_modules" || name == "target" || name == "dist" || name == "build" || name == "__pycache__" || name == "vendor" || name == "out"
+}
+
+fn walk_files(dir: str, prefix: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 4 || out.len() >= 500 { return }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        if out.len() >= 500 { break }
+        if e.name.starts_with(".") { continue }
+        let rel = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        let full = "${dir}/${e.name}"
+        if e.kind is .Dir {
+            if skip_walk_dir(e.name) { continue }
+            walk_files(full, rel, depth + 1, mut out)
+        } else if e.kind is .File {
+            out.push(rel)
+        }
+    }
+}
+
+/// Project files under `workdir` for the `@` completion menu (bounded, skipping build dirs).
+fn load_files(workdir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let wd = if workdir.is_empty() { "." } else { workdir }
+    walk_files(wd, "", 0, mut out)
+    out.sort()
+    out
+}
+
 fn count_newlines(s: str) -> u64 {
     let n: u64 = 0
     for i in 0..s.len() {
@@ -611,11 +751,17 @@ pub fn App.insert_paste(mut a: App, paste: str) {
         let (s, _) = insert_at(a.resume_filter, a.resume_filter.len(), clean)
         a.resume_filter = s
         a.resume_index = 0
+    } else if a.modal == MODAL_PROVIDERS {
+        let (s, _) = insert_at(a.provider_filter, a.provider_filter.len(), clean)
+        a.provider_filter = s
+        a.provider_index = 0
     } else {
         let (s, c) = insert_at(a.input, a.cursor, clean)
         a.input = s
         a.cursor = c
         a.menu_index = 0
+        a.file_index = 0
+        if !a.files_loaded && at_token_start(a.input, a.cursor) >= 0 { a.need_files = true }
     }
 }
 
@@ -668,12 +814,37 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                     } else {
                         a.settings_index = (a.settings_index + 1) % SETTINGS_ROWS
                     }
-                } else if up {
-                    a.scroll_up += 3
-                } else if a.scroll_up > 3 {
-                    a.scroll_up -= 3
-                } else {
-                    a.scroll_up = 0
+                } else if a.modal == MODAL_PROVIDERS {
+                    let shown = provider_filtered(a)
+                    if shown.len() > 0 {
+                        if up {
+                            if a.provider_index > 0 { a.provider_index -= 1 } else { a.provider_index = shown.len() - 1 }
+                        } else {
+                            a.provider_index = (a.provider_index + 1) % shown.len()
+                        }
+                    }
+                } else if a.modal == MODAL_NONE {
+                    let sm = slash_matches(a.input)
+                    let fm = file_matches(a)
+                    if sm.len() > 0 {
+                        if up {
+                            if a.menu_index > 0 { a.menu_index -= 1 } else { a.menu_index = sm.len() - 1 }
+                        } else {
+                            a.menu_index = (a.menu_index + 1) % sm.len()
+                        }
+                    } else if fm.len() > 0 {
+                        if up {
+                            if a.file_index > 0 { a.file_index -= 1 } else { a.file_index = fm.len() - 1 }
+                        } else {
+                            a.file_index = (a.file_index + 1) % fm.len()
+                        }
+                    } else if up {
+                        a.scroll_up += 3
+                    } else if a.scroll_up > 3 {
+                        a.scroll_up -= 3
+                    } else {
+                        a.scroll_up = 0
+                    }
                 }
             } else if kind == terminal.MOUSE_PRESS && button == 0 && a.modal == MODAL_NONE {
                 click_at(mut a, row)
@@ -867,6 +1038,74 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                 return Act.Stay
             }
 
+            // ---- login provider picker ----
+            if a.modal == MODAL_PROVIDERS {
+                if code == terminal.KEY_ESCAPE {
+                    a.modal = MODAL_NONE
+                    a.status = "login cancelled"
+                    return Act.Stay
+                }
+                let shown = provider_filtered(a)
+                if code == terminal.KEY_ENTER {
+                    if shown.len() > 0 {
+                        let idx = std.num.min(a.provider_index, shown.len() - 1)
+                        let chosen = shown[idx].clone()
+                        match freehand.presets.lookup(chosen) {
+                            .Some(p) => {
+                                a.modal = MODAL_KEY
+                                a.modal_provider = p.name.clone()
+                                a.modal_input = ""
+                                a.modal_cursor = 0
+                                a.provider_filter = ""
+                                a.status = "paste the API key for ${p.name} (hidden) · Enter keeps the saved key · Esc cancels"
+                            },
+                            .None => {
+                                a.modal = MODAL_NONE
+                                a.status = "unknown provider '$chosen'"
+                            },
+                        }
+                    }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_UP {
+                    if a.provider_index > 0 {
+                        a.provider_index -= 1
+                    } else if shown.len() > 0 {
+                        a.provider_index = shown.len() - 1
+                    }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_DOWN {
+                    if shown.len() > 0 { a.provider_index = (a.provider_index + 1) % shown.len() }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_PAGE_UP {
+                    if a.provider_index > 8 { a.provider_index -= 8 } else { a.provider_index = 0 }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_PAGE_DOWN {
+                    if shown.len() > 0 {
+                        let next = a.provider_index + 8
+                        a.provider_index = if next >= shown.len() { shown.len() - 1 } else { next }
+                    }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    let (s, _) = backspace_at(a.provider_filter, a.provider_filter.len())
+                    a.provider_filter = s
+                    a.provider_index = 0
+                    return Act.Stay
+                }
+                if (mods & terminal.MOD_CTRL) != 0 || (mods & terminal.MOD_ALT) != 0 { return Act.Stay }
+                if code >= 32 && code != 127 {
+                    let ch = char_to_str(code)
+                    let (s, _) = insert_at(a.provider_filter, a.provider_filter.len(), ch)
+                    a.provider_filter = s
+                    a.provider_index = 0
+                }
+                return Act.Stay
+            }
+
             // ---- model picker modal ----
             if a.modal == MODAL_PICKER {
                 if code == terminal.KEY_ESCAPE {
@@ -1050,6 +1289,42 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                 }
             }
 
+            // @-file completion menu
+            let fm = file_matches(a)
+            if fm.len() > 0 && at_token_start(a.input, a.cursor) >= 0 {
+                if code == terminal.KEY_TAB || code == terminal.KEY_ENTER {
+                    let idx = std.num.min(a.file_index, fm.len() - 1)
+                    let chosen = fm[idx].clone()
+                    let start = at_token_start(a.input, a.cursor).to_u64()
+                    let end = std.num.min(a.cursor, a.input.len())
+                    let pre: view str = a.input[0..start]
+                    let post: view str = a.input[end..]
+                    let ins = "@${chosen} "
+                    a.input = "${pre}${ins}${post}"
+                    a.cursor = start + ins.len()
+                    a.file_index = 0
+                    a.menu_index = 0
+                    return Act.Stay
+                }
+                if code == terminal.KEY_UP {
+                    if a.file_index > 0 { a.file_index -= 1 } else { a.file_index = fm.len() - 1 }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_DOWN {
+                    a.file_index = (a.file_index + 1) % fm.len()
+                    return Act.Stay
+                }
+                if code == terminal.KEY_PAGE_UP {
+                    if a.file_index > 8 { a.file_index -= 8 } else { a.file_index = 0 }
+                    return Act.Stay
+                }
+                if code == terminal.KEY_PAGE_DOWN {
+                    let next = a.file_index + 8
+                    a.file_index = if next >= fm.len() { fm.len() - 1 } else { next }
+                    return Act.Stay
+                }
+            }
+
             if code == terminal.KEY_ENTER {
                 if a.busy {
                     a.status = "still working — wait for the turn to finish"
@@ -1086,6 +1361,8 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                 a.input = s
                 a.cursor = c
                 a.menu_index = 0
+                a.file_index = 0
+                if !a.files_loaded && at_token_start(a.input, a.cursor) >= 0 { a.need_files = true }
                 return Act.Stay
             }
             if code == terminal.KEY_DELETE {
@@ -1093,22 +1370,28 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                 a.input = s
                 a.cursor = c
                 a.menu_index = 0
+                a.file_index = 0
+                if !a.files_loaded && at_token_start(a.input, a.cursor) >= 0 { a.need_files = true }
                 return Act.Stay
             }
             if code == terminal.KEY_LEFT {
                 a.cursor = prev_boundary(a.input, a.cursor)
+                a.file_index = 0
                 return Act.Stay
             }
             if code == terminal.KEY_RIGHT {
                 a.cursor = next_boundary(a.input, a.cursor)
+                a.file_index = 0
                 return Act.Stay
             }
             if code == terminal.KEY_HOME {
                 a.cursor = 0
+                a.file_index = 0
                 return Act.Stay
             }
             if code == terminal.KEY_END {
                 a.cursor = a.input.len()
+                a.file_index = 0
                 return Act.Stay
             }
             if code == terminal.KEY_UP {
@@ -1134,6 +1417,8 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                 a.input = s
                 a.cursor = c
                 a.menu_index = 0
+                a.file_index = 0
+                if !a.files_loaded && at_token_start(a.input, a.cursor) >= 0 { a.need_files = true }
             }
             Act.Stay
         },
@@ -1286,7 +1571,8 @@ fn spinner_glyph(frame: u64) -> str {
 }
 
 fn help_text() -> str {
-    "/login [provider]  save a provider's API key (hidden) and fetch its models\n/logout            remove the stored API key\n/model [name]      pick a model from a list, or switch to NAME\n/reasoning [level] set or cycle reasoning effort: low, medium, high, max (Shift+Tab cycles)\n/session           session info, context breakdown, cache rate and token totals
+    "/login [provider]  choose a provider (or name one), save its API key (hidden) and fetch models
+/plugins [name]    toggle plugins in settings, or toggle NAME directly\n/logout            remove the stored API key\n/model [name]      pick a model from a list, or switch to NAME\n/reasoning [level] set or cycle reasoning effort: low, medium, high, max (Shift+Tab cycles)\n/session           session info, context breakdown, cache rate and token totals
 /copy [last|all|thinking]  copy the last reply, the whole transcript or thinking to the clipboard
 /select            toggle mouse selection mode (native drag-select; F2 also toggles)\n/settings          thinking on/off, effort and plugin toggles\n/skills            list the skills found locally and globally\n/mcp               list the configured MCP servers\n/resume [id]       resume an earlier session (picks from a list)
 /new               start a fresh session (same provider and key)\n/help              this list\n/quit              leave (also /exit, Ctrl-C, or Esc twice)\nanything else is sent to the model as your next message\nkeys: Enter send · Shift+Tab cycles reasoning · Up/PgUp or wheel scroll · Tab completes commands · ? shortcuts · Esc Esc quits"
@@ -1329,6 +1615,8 @@ fn kind_prefix(k: Kind) -> str {
 struct Seg {
     text: str,
     style: terminal.Style,
+    /// OSC 8 target URL when this segment is a hyperlink.
+    link: str = "",
 }
 
 struct VLine {
@@ -1428,7 +1716,8 @@ fn md_inline(line: str, base: terminal.Style) -> Vec<Seg> {
                         buf = ""
                     }
                     let label: view str = line[i + 1..close]
-                    segs.push(Seg { text: "$label", style: md_style(base, bold, italic, false, true) })
+                    let target: view str = line[close + 2..endp]
+                    segs.push(Seg { text: "$label", style: md_style(base, bold, italic, false, true), link: target.trim().clone() })
                     i = endp + 1
                     continue
                 }
@@ -1632,6 +1921,22 @@ fn build_lines(a: App, content_w: u64) -> Vec<VLine> {
             out.push(vl("", style))
             continue
         }
+        if e.kind is Kind.Tool && e.text.trim().starts_with("↗ ") {
+            let trimmed = e.text.trim()
+            let url = trimmed[4..].trim().clone()
+            let base_style = kind_style(Kind.Tool)
+            let link_style = terminal.Style {
+                fg: base_style.fg,
+                bg: base_style.bg,
+                attr: terminal.attr_with(base_style.attr, terminal.ATTR_UNDERLINE),
+            }
+            let segs: Vec<Seg> = []
+            segs.push(Seg { text: "  ↗ ", style: base_style })
+            segs.push(Seg { text: url.clone(), style: link_style, link: url })
+            out.push(VLine { segs: move segs, entry: entry_id })
+            out.push(vl("", style))
+            continue
+        }
         let wrapped = wrap_text(e.text, wrap_w)
         for i in 0..wrapped.len() {
             if i == 0 {
@@ -1794,7 +2099,7 @@ fn paint_input(mut g: terminal.Grid, a: App, y: u64) {
     let cursor_style = terminal.Style { fg: freehand.fx.col(freehand.fx.ACCENT), bg: freehand.fx.col(freehand.fx.ACCENT), attr: terminal.ATTR_NONE }
 
     if a.modal != MODAL_NONE {
-        let prompt: str = if a.modal == MODAL_KEY { "key: " } else if a.modal == MODAL_PICKER || a.modal == MODAL_RESUME { "filter: " } else { "› " }
+        let prompt: str = if a.modal == MODAL_KEY { "key: " } else if a.modal == MODAL_PICKER || a.modal == MODAL_RESUME || a.modal == MODAL_PROVIDERS { "filter: " } else { "› " }
         let pstyle = if a.modal == MODAL_KEY {
             freehand.fx.style(freehand.fx.WARN, terminal.ATTR_BOLD)
         } else {
@@ -1808,6 +2113,8 @@ fn paint_input(mut g: terminal.Grid, a: App, y: u64) {
             a.picker_filter.clone()
         } else if a.modal == MODAL_RESUME {
             a.resume_filter.clone()
+        } else if a.modal == MODAL_PROVIDERS {
+            a.provider_filter.clone()
         } else {
             a.input.clone()
         }
@@ -1817,6 +2124,8 @@ fn paint_input(mut g: terminal.Grid, a: App, y: u64) {
             width_of(a.picker_filter)
         } else if a.modal == MODAL_RESUME {
             width_of(a.resume_filter)
+        } else if a.modal == MODAL_PROVIDERS {
+            width_of(a.provider_filter)
         } else {
             width_of(a.input[0..a.cursor])
         }
@@ -2154,7 +2463,7 @@ fn pad3(v: u64) -> str {
 
 /// The command descriptions for the slash menu.
 fn command_desc(cmd: str) -> str {
-    if cmd == "/login" { "save a provider's API key and fetch its models" }
+    if cmd == "/login" { "choose a provider, save its API key and fetch its models" }
     else if cmd == "/logout" { "remove the stored API key" }
     else if cmd == "/model" { "pick a model from a list" }
     else if cmd == "/reasoning" { "set or cycle reasoning effort: low, medium, high, max (Shift+Tab cycles)" }
@@ -2162,6 +2471,7 @@ fn command_desc(cmd: str) -> str {
     else if cmd == "/copy" { "copy last reply / transcript / thinking to the clipboard" }
     else if cmd == "/select" { "toggle mouse selection mode (drag-select & copy)" }
     else if cmd == "/settings" { "thinking, reasoning effort and plugins" }
+    else if cmd == "/plugins" { "toggle plugins (opens settings on the plugin rows)" }
     else if cmd == "/skills" { "list the skills found in .agent/skills (local and global)" }
     else if cmd == "/mcp" { "list the configured MCP servers" }
     else if cmd == "/resume" { "resume an earlier session" }
@@ -2169,6 +2479,31 @@ fn command_desc(cmd: str) -> str {
     else if cmd == "/help" { "all commands" }
     else if cmd == "/quit" || cmd == "/exit" { "leave fhb" }
     else { "" }
+}
+
+fn paint_file_menu(mut g: terminal.Grid, a: App, y0: u64, w: u64) {
+    let max_rows: u64 = 8
+    let shown = file_matches(a)
+    let total = shown.len()
+    let rows_n = std.num.min(total, max_rows)
+    let start = if a.file_index >= rows_n { a.file_index + 1 - rows_n } else { 0 }
+    for i in 0..rows_n {
+        let k = start + i
+        if k >= total { break }
+        let y = y0 + i
+        let sel = k == a.file_index
+        if sel {
+            terminal.clear_rect(mut g, terminal.rect(0, y, w, 1), freehand.fx.style_bg(freehand.fx.TEXT, freehand.fx.BAND, terminal.ATTR_NONE))
+        }
+        let marker: str = if sel { " ❯ " } else { "   " }
+        let x = terminal.put_str_clipped(mut g, 1, y, w - 2, marker, freehand.fx.style(if sel { freehand.fx.ACCENT } else { freehand.fx.DIM }, terminal.ATTR_BOLD))
+        let _ = terminal.put_str_clipped(mut g, x, y, w - x - 2, shown[k], freehand.fx.style(if sel { freehand.fx.ACCENT } else { freehand.fx.TEXT }, if sel { terminal.ATTR_BOLD } else { terminal.ATTR_NONE }))
+    }
+    if total > max_rows {
+        let y = y0 + rows_n
+        let more = "   ${a.file_index + 1} of $total · ↑↓ for more"
+        let _ = terminal.put_str_clipped(mut g, 1, y, w - 2, more, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_DIM))
+    }
 }
 
 fn paint_menu(mut g: terminal.Grid, a: App, matches: Vec<str>, y0: u64, w: u64) {
@@ -2244,7 +2579,7 @@ fn shortcuts() -> Vec<(str, str)> {
     out.push(("esc esc", "quit"))
     out.push(("ctrl+c", "quit"))
     out.push(("/model", "pick a model"))
-    out.push(("/login", "save a key"))
+    out.push(("/login", "pick provider & key"))
     out.push(("/resume", "resume session"))
     out.push(("ctrl+y", "copy last reply"))
     out.push(("f2", "select mode (copy)"))
@@ -2509,7 +2844,12 @@ fn paint_skills(mut g: terminal.Grid, a: App, conv_top: u64, conv_h: u64, w: u64
         for seg in lines[k].segs {
             if mut_x >= content_w + 1 { break }
             let rem = content_w - (mut_x - 1)
-            mut_x = terminal.put_str_clipped(mut g, mut_x, y, rem, seg.text, seg.style)
+            let sx = mut_x
+            let ex = terminal.put_str_clipped(mut g, mut_x, y, rem, seg.text, seg.style)
+            if !seg.link.is_empty() && ex > sx {
+                link_cells(mut g, y, sx, ex - sx, seg.link)
+            }
+            mut_x = ex
         }
     }
     if total > view_h {
@@ -2842,6 +3182,47 @@ fn paint_resume(mut g: terminal.Grid, a: App, conv_top: u64, conv_h: u64, w: u64
     }
 }
 
+fn paint_providers(mut g: terminal.Grid, a: App, conv_top: u64, conv_h: u64, w: u64) {
+    if conv_h < 4 { return }
+    let base = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
+    for y in conv_top..conv_top + conv_h {
+        terminal.clear_rect(mut g, terminal.rect(0, y, w, 1), base)
+    }
+    let shown = provider_filtered(a)
+    let tx = terminal.put_str(mut g, 1, conv_top, " ✦ login", freehand.fx.style(freehand.fx.ACCENT, terminal.ATTR_BOLD))
+    let hint = "choose a provider · ↑↓ select · Enter continues · Esc cancel"
+    let _ = terminal.put_str_clipped(mut g, tx, conv_top, w - tx - 1, "  $hint", freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+    let list_top = conv_top + 2
+    let view_h = if conv_h > 2 { conv_h - 2 } else { 1 }
+    if shown.len() == 0 {
+        let msg = "  no providers match '${a.provider_filter}'"
+        let _ = terminal.put_str_clipped(mut g, 1, list_top, w - 2, msg, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+        return
+    }
+    let sel = std.num.min(a.provider_index, shown.len() - 1)
+    let start = if sel >= view_h { sel + 1 - view_h } else { 0 }
+    let name_w: u64 = 24
+    for i in 0..view_h {
+        let k = start + i
+        if k >= shown.len() { break }
+        let y = list_top + i
+        let is_sel = k == sel
+        if is_sel {
+            terminal.clear_rect(mut g, terminal.rect(0, y, w, 1), freehand.fx.style_bg(freehand.fx.TEXT, freehand.fx.BAND, terminal.ATTR_NONE))
+        }
+        let marker: str = if is_sel { " ❯ " } else { "   " }
+        let mx = terminal.put_str_clipped(mut g, 1, y, w - 2, marker, freehand.fx.style(if is_sel { freehand.fx.ACCENT } else { freehand.fx.DIM }, terminal.ATTR_BOLD))
+        let _ = terminal.put_str_clipped(mut g, mx, y, name_w, shown[k], freehand.fx.style(if is_sel { freehand.fx.ACCENT } else { freehand.fx.TEXT }, if is_sel { terminal.ATTR_BOLD } else { terminal.ATTR_NONE }))
+        if w > mx + name_w + 4 {
+            let _ = terminal.put_str_clipped(mut g, mx + name_w, y, w - mx - name_w - 2, provider_desc(shown[k]), freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+        }
+    }
+    if shown.len() > view_h {
+        let pos = "${start + 1}-${std.num.min(start + view_h, shown.len())} of ${shown.len()}"
+        let _ = terminal.put_str_clipped(mut g, w - pos.len() - 2, conv_top, pos.len() + 1, pos, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_DIM))
+    }
+}
+
 fn paint_picker(mut g: terminal.Grid, a: App, conv_top: u64, conv_h: u64, w: u64) {
     if conv_h < 4 { return }
     let shown = picker_filtered(a)
@@ -2881,10 +3262,18 @@ fn paint_picker(mut g: terminal.Grid, a: App, conv_top: u64, conv_h: u64, w: u64
 }
 
 fn menu_height(a: App) -> u64 {
+    if a.modal != MODAL_NONE { return 0 }
     let matches = slash_matches(a.input)
-    if a.modal != MODAL_NONE || matches.len() == 0 { return 0 }
-    let n = std.num.min(matches.len(), 8)
-    if matches.len() > 8 { n + 1 } else { n }
+    if matches.len() > 0 {
+        let n = std.num.min(matches.len(), 8)
+        return if matches.len() > 8 { n + 1 } else { n }
+    }
+    let fm = file_matches(a)
+    if fm.len() > 0 {
+        let n = std.num.min(fm.len(), 8)
+        return if fm.len() > 8 { n + 1 } else { n }
+    }
+    0
 }
 
 fn help_height(a: App, w: u64, h: u64) -> u64 {
@@ -2893,6 +3282,27 @@ fn help_height(a: App, w: u64, h: u64) -> u64 {
     let cols: u64 = if w >= 110 { 3 } else if w >= 64 { 2 } else { 1 }
     let rows = (items + cols - 1) / cols
     std.num.min(rows, if h > 14 { h / 2 } else { 4 })
+}
+
+const LINK_SHIFT: u64 = 50
+const LINK_BITS_MASK: u64 = 0x3FFF
+
+/// Attaches an OSC 8 hyperlink slot to the cells just drawn at `row`, `x0..x0+width`.
+fn link_cells(mut g: terminal.Grid, row: u64, x0: u64, width: u64, url: str) {
+    if url.is_empty() || width == 0 { return }
+    let slot = terminal.link_slot(mut g, url)
+    if slot == 0 { return }
+    let a: Vec<u64> = []
+    let b: Vec<u64> = []
+    for i in 0..width {
+        let col = x0 + i
+        if col >= g.cols { break }
+        let c = terminal.cell(g, col, row)
+        let cleared = c.a & ~(LINK_BITS_MASK << LINK_SHIFT)
+        a.push(cleared | ((slot & LINK_BITS_MASK) << LINK_SHIFT))
+        b.push(c.b)
+    }
+    let _ = terminal.put_lanes(mut g, row, x0, a, b)
 }
 
 pub fn paint(mut g: terminal.Grid, a: App, now_ns: u64) {
@@ -2934,7 +3344,12 @@ pub fn paint(mut g: terminal.Grid, a: App, now_ns: u64) {
         for seg in lines[k].segs {
             if mut_x >= content_w + 1 { break }
             let rem = content_w - (mut_x - 1)
-            mut_x = terminal.put_str_clipped(mut g, mut_x, y, rem, seg.text, seg.style)
+            let sx = mut_x
+            let ex = terminal.put_str_clipped(mut g, mut_x, y, rem, seg.text, seg.style)
+            if !seg.link.is_empty() && ex > sx {
+                link_cells(mut g, y, sx, ex - sx, seg.link)
+            }
+            mut_x = ex
         }
     }
 
@@ -2956,7 +3371,11 @@ pub fn paint(mut g: terminal.Grid, a: App, now_ns: u64) {
     mut_y += 1
     if menu_h > 0 {
         let matches = slash_matches(a.input)
-        paint_menu(mut g, a, matches, mut_y, w)
+        if matches.len() > 0 {
+            paint_menu(mut g, a, matches, mut_y, w)
+        } else {
+            paint_file_menu(mut g, a, mut_y, w)
+        }
     } else if help_h > 0 {
         paint_help(mut g, a, mut_y, w, help_h)
     } else {
@@ -2974,6 +3393,8 @@ pub fn paint(mut g: terminal.Grid, a: App, now_ns: u64) {
         paint_resume(mut g, a, 0, conv_h, w)
     } else if a.modal == MODAL_SESSION {
         paint_session(mut g, a, 0, conv_h, w)
+    } else if a.modal == MODAL_PROVIDERS {
+        paint_providers(mut g, a, 0, conv_h, w)
     }
 }
 
@@ -3187,6 +3608,9 @@ fn resume_session(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys
     }
     a.entries.clear()
     a.pastes.clear()
+    a.files.clear()
+    a.files_loaded = false
+    a.file_index = 0
     for m in msgs {
         if m.role == "user" {
             if m.content is .Some(t) && !t.trim().is_empty() {
@@ -3233,6 +3657,9 @@ fn new_session(mut a: App) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fail
     a.cfg.session_id = "ses_${std.text.fmt_hex_u64(std.sys.Clock.now(), 16)}"
     a.entries.clear()
     a.pastes.clear()
+    a.files.clear()
+    a.files_loaded = false
+    a.file_index = 0
     a.context_tokens = 0
     a.cost_text = ""
     a.total_prompt = 0
@@ -3327,6 +3754,14 @@ pub fn run_tui(args: freehand.Cli, session_in: str, cfg_in: freehand.config.Conf
                 app.session_rows = build_session_rows(app)
                 app.session_scroll = 0
                 app.modal = MODAL_SESSION
+                dirty = true
+            }
+            if app.need_files {
+                app.need_files = false
+                if !app.files_loaded {
+                    app.files = load_files(app.cfg.workdir)
+                    app.files_loaded = true
+                }
                 dirty = true
             }
             if app.need_resume {
@@ -3772,7 +4207,7 @@ test "wrap_text breaks long lines and keeps short ones" {
 
 test "slash menu matches commands, exact match first" {
     let all = slash_matches("/")
-    assert all.len() == 15
+    assert all.len() == 16
     let lo = slash_matches("/lo")
     assert lo == ["/login", "/logout"]
     let mo = slash_matches("/model")
@@ -3933,23 +4368,75 @@ test "Up/Down and the mouse wheel scroll, but Up/Down move the slash menu when i
     assert a.input == "/logout "
 }
 
-test "login modal applies the preset and stores the key in memory" {
+test "login opens a provider picker, applies the preset and stores the key" {
     let a = App.new("/tmp/s", freehand.config.Config { provider: "openai-chat", api_base: "http://x/v1", ..freehand.config.Config {} }, freehand.config.Config {})
+    let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }
     a.insert_paste("/login")
-    let act = a.on_key(terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, "", 0)
+    let act = a.on_key(enter, "", 0)
     assert act is Act.Stay
+    assert a.modal == MODAL_PROVIDERS
+    assert a.provider_items.len() >= 10
+    // filter to opencode-go, then Enter moves to the key modal
+    a.insert_paste("opencode-go")
+    let shown = provider_filtered(a)
+    assert shown.len() >= 1 && shown[0] == "opencode-go"
+    let _ = a.on_key(enter, "", 0)
     assert a.modal == MODAL_KEY
-    // paste the key, then Enter
+    assert a.modal_provider == "opencode-go"
     a.insert_paste("oc_sk_test")
-    let act2 = a.on_key(terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, "", 0)
+    let act2 = a.on_key(enter, "", 0)
     assert act2 is Act.Stay
     assert a.modal == MODAL_NONE
+    assert a.cfg.provider == "opencode-go"
+    assert a.cfg.api_base == "https://opencode.ai/inference/go/openai/v1"
     assert a.cfg.api_key == "oc_sk_test"
     assert a.global.api_key == "oc_sk_test"
     assert a.need_save
     assert a.need_fetch
     assert a.login_pending
     assert a.busy
+    // /login provider still works directly
+    let b = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    b.insert_paste("/login deepseek")
+    let _ = b.on_key(enter, "", 0)
+    assert b.modal == MODAL_KEY && b.modal_provider == "deepseek"
+}
+
+test "/plugins opens settings on the plugin rows and toggles a named plugin" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }
+    a.insert_paste("/plugins")
+    let _ = a.on_key(enter, "", 0)
+    assert a.modal == MODAL_SETTINGS && a.settings_index == 1
+    a.modal = MODAL_NONE
+    a.insert_paste("/plugins bash off")
+    let _ = a.on_key(enter, "", 0)
+    assert !freehand.plugins.enabled(a.cfg, "bash")
+    assert !freehand.plugins.enabled(a.global, "bash")
+    assert a.need_save
+    a.insert_paste("/plugins nope")
+    let _ = a.on_key(enter, "", 0)
+    assert a.status.contains("unknown plugin")
+}
+
+test "@ file completion filters, moves and inserts the chosen path" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    a.files = ["README.md", "src/main.blood", "src/tui/screen.blood"]
+    a.files_loaded = true
+    a.insert_paste("look at @src")
+    let matches = file_matches(a)
+    assert matches.len() == 2 && matches[0] == "src/main.blood"
+    let down = terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0, kind: terminal.KEY_PRESS }
+    let _ = a.on_key(down, "", 0)
+    assert a.file_index == 1
+    let tab = terminal.Event.Key { code: terminal.KEY_TAB, mods: 0, kind: terminal.KEY_PRESS }
+    let _ = a.on_key(tab, "", 0)
+    assert a.input == "look at @src/tui/screen.blood "
+    assert a.cursor == a.input.len()
+    assert file_matches(a).len() == 0
+    let b = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    b.insert_paste("@")
+    assert b.need_files
 }
 
 test "stream deltas build a live thinking block and assistant message, then collapse" {
