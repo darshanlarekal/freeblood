@@ -103,8 +103,13 @@ Run `fhb` with no prompt on a terminal and it opens the full-screen UI, ported f
   tokens (-80%)") and slides back — FreeHand's 30 fps keyframe plan, drawn at 60 fps.
 - **Input** between two rules with the placeholder `Ask anything · / commands · @ files` (or
   `Write to the model; it reads this before its next step` while busy), `›` accent prompt, block
-  cursor; Left/Right/Home/End, Backspace/Delete, Ctrl-U, bracketed paste, UTF-8 aware.
-  A final reply is shown once (only interim text before a tool call is echoed early).
+  cursor; Left/Right/Home/End, Backspace/Delete, Ctrl-U, bracketed paste, UTF-8 aware. Long input
+  wraps and grows the input box up to 5 lines. Large pastes (>240 chars or 3+ lines) become a
+  compact chip row above the input (`▣ #1 · 1,234 chars`, blue on a dark band) instead of
+  flooding the line; Enter sends the typed text plus the pasted blocks (shown compactly as
+  `▣ #1 · …` in the transcript), Backspace on an empty input removes the last chip, and Ctrl-U/Esc
+  clears chips too. A final reply is shown once (only interim text before a tool call is echoed
+  early).
 - **Command menu:** typing `/` pops matching commands with descriptions above the input;
   `❯` marks the selection, ↑/↓ move, Tab completes, Enter runs, Esc clears.
 - **`?` shortcut sheet:** press `?` on an empty input for the key list — aligned columns on a

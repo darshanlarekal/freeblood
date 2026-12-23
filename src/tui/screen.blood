@@ -61,6 +61,12 @@ pub struct Entry {
     pub streaming: bool = false,
 }
 
+/// One large pasted block kept out of the input line and shown as a chip until sent.
+struct PasteItem {
+    text: str,
+    chars: u64 = 0,
+}
+
 /// One line in the /session panel.
 struct SessionRow {
     text: str,
@@ -117,6 +123,7 @@ pub struct App {
     total_turns: u64 = 0,
     total_calls: u64 = 0,
     total_bash: u64 = 0,
+    pastes: Vec<PasteItem> = [],
     copy_pending: Option<str> = Option.None,
     select_mode: bool = false,
     need_mouse_sync: bool = false,
@@ -570,9 +577,28 @@ fn clear_esc_hint(mut a: App) {
 }
 
 /// Inserts pasted text into the active input (newlines flattened to spaces).
+fn count_newlines(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 10 { n += 1 }
+    }
+    n
+}
+
+/// Large pastes (long text or several lines) become a chip instead of flooding the input line.
 pub fn App.insert_paste(mut a: App, paste: str) {
     if a.modal == MODAL_SESSION { return }
-    let clean = paste.replace("\n", " ").replace("\r", " ")
+    let raw = paste.replace("\r\n", "\n").replace("\r", "\n")
+    if a.modal == MODAL_NONE && (raw.len() > 240 || count_newlines(raw) >= 3) {
+        let body = raw.trim_end().clone()
+        if body.is_empty() { return }
+        let chars = count_chars(body)
+        a.pastes.push(PasteItem { text: body, chars: chars })
+        let idx = a.pastes.len()
+        a.status = "pasted #${idx} · ${fmt_num(chars)} chars · Backspace removes it"
+        return
+    }
+    let clean = raw.replace("\n", " ")
     if a.modal == MODAL_KEY {
         let (s, c) = insert_at(a.modal_input, a.modal_cursor, clean)
         a.modal_input = s
@@ -937,6 +963,7 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                     a.input = ""
                     a.cursor = 0
                     a.menu_index = 0
+                    a.pastes.clear()
                     return Act.Stay
                 }
                 if code == ctrl_y {
@@ -974,6 +1001,7 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                 a.input = ""
                 a.cursor = 0
                 a.menu_index = 0
+                a.pastes.clear()
                 a.status = ESC_HINT
                 return Act.Stay
             }
@@ -1028,19 +1056,32 @@ pub fn App.on_key(mut a: App, ev: terminal.Event, paste: str, now_ns: u64) -> Ac
                     return Act.Stay
                 }
                 let line = a.input.trim().clone()
-                if line.is_empty() { return Act.Stay }
+                if line.is_empty() && a.pastes.len() == 0 { return Act.Stay }
+                if line.starts_with("/") && a.pastes.len() == 0 {
+                    a.input = ""
+                    a.cursor = 0
+                    a.menu_index = 0
+                    return slash(mut a, line)
+                }
+                let full = expand_prompt(line, a.pastes)
+                let shown = display_prompt(line, a.pastes)
                 a.input = ""
                 a.cursor = 0
                 a.menu_index = 0
-                if line.starts_with("/") { return slash(mut a, line) }
-                a.add(Kind.User, line.clone(), "")
+                a.pastes.clear()
+                a.add(Kind.User, shown, "")
                 a.scroll_up = 0
                 a.busy = true
                 a.status = ""
-                a.pending_prompt = .Some(line)
+                a.pending_prompt = .Some(full)
                 return Act.Turn
             }
             if code == terminal.KEY_BACKSPACE {
+                if a.input.is_empty() && a.cursor == 0 && a.pastes.len() > 0 {
+                    a.pastes.truncate(a.pastes.len() - 1)
+                    a.status = ""
+                    return Act.Stay
+                }
                 let (s, c) = backspace_at(a.input, a.cursor)
                 a.input = s
                 a.cursor = c
@@ -1646,66 +1687,191 @@ fn pad2(v: u64) -> str {
     if v < 10 { "0$v" } else { "$v" }
 }
 
+/// The model-facing prompt: typed text followed by each pasted block.
+fn expand_prompt(typed: str, pastes: Vec<PasteItem>) -> str {
+    let out = typed.clone()
+    for i in 0..pastes.len() {
+        let p = pastes[i]
+        if !out.is_empty() { out.push("\n\n") }
+        out.push("--- pasted #${i + 1} (${fmt_num(p.chars)} chars) ---\n${p.text}")
+    }
+    out
+}
+
+/// The compact transcript line for a message with pastes.
+fn display_prompt(typed: str, pastes: Vec<PasteItem>) -> str {
+    let out = typed.clone()
+    for i in 0..pastes.len() {
+        if !out.is_empty() { out.push(" ") }
+        out.push("▣ #${i + 1} · ${fmt_num(pastes[i].chars)} chars")
+    }
+    out
+}
+
+/// Chip rows for the input box: `▣ #1 · 1,234 chars`, wrapping across rows when needed.
+fn paste_chip_rows(a: App, w: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    if a.pastes.len() == 0 { return rows }
+    let limit = if w > 8 { w - 4 } else { 10 }
+    let cur = ""
+    for i in 0..a.pastes.len() {
+        let chip = " ▣ #${i + 1} · ${fmt_num(a.pastes[i].chars)} chars "
+        if !cur.is_empty() && width_of(cur) + width_of(chip) + 1 > limit {
+            rows.push(cur.clone())
+            cur = ""
+        }
+        if !cur.is_empty() { cur.push(" ") }
+        cur.push(chip)
+    }
+    if !cur.is_empty() { rows.push(cur) }
+    rows
+}
+
+@derive(Copy)
+struct InputLine {
+    start: u64,
+    end: u64,
+}
+
+/// Hard-wraps input text to `width` columns, tracking byte spans for the cursor.
+fn input_lines(text: str, width: u64) -> Vec<InputLine> {
+    let out: Vec<InputLine> = []
+    if width == 0 {
+        out.push(InputLine { start: 0, end: 0 })
+        return out
+    }
+    let start: u64 = 0
+    let cols: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let nb = next_boundary(text, i)
+        let cw = width_of(text[i..nb])
+        if cols + cw > width && i > start {
+            out.push(InputLine { start: start, end: i })
+            start = i
+            cols = 0
+        }
+        cols += cw
+        i = nb
+    }
+    out.push(InputLine { start: start, end: text.len() })
+    out
+}
+
+fn input_cursor_pos(lines: Vec<InputLine>, text: str, cursor: u64) -> (u64, u64) {
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if cursor >= l.start && cursor <= l.end {
+            if cursor == l.end && i + 1 < lines.len() && l.end > l.start { continue }
+            return (i, width_of(text[l.start..cursor]))
+        }
+    }
+    let last = if lines.len() > 0 { lines.len() - 1 } else { 0 }
+    (last, width_of(text[lines[last].start..cursor]))
+}
+
+fn input_avail(w: u64) -> u64 {
+    if w > 5 { w - 5 } else { 1 }
+}
+
+/// Height of the input box: paste-chip rows plus wrapped text lines (max 5 lines of text).
+fn input_height(a: App, w: u64) -> u64 {
+    if a.modal != MODAL_NONE { return 1 }
+    let chips = paste_chip_rows(a, w).len()
+    let text_lines: u64 = if a.input.is_empty() {
+        1
+    } else {
+        std.num.min(input_lines(a.input, input_avail(w)).len(), 5u64)
+    }
+    std.num.max(1u64, chips + text_lines)
+}
+
 fn paint_input(mut g: terminal.Grid, a: App, y: u64) {
     let w = g.cols
     let base = freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE)
-    terminal.clear_rect(mut g, terminal.rect(0, y, w, 1), base)
-    let prompt: str = if a.modal == MODAL_KEY { "key: " } else if a.modal == MODAL_PICKER || a.modal == MODAL_RESUME { "filter: " } else { "› " }
-    let pstyle = if a.modal == MODAL_KEY {
-        freehand.fx.style(freehand.fx.WARN, terminal.ATTR_BOLD)
-    } else {
-        freehand.fx.style(freehand.fx.ACCENT, terminal.ATTR_BOLD)
-    }
-    let x = terminal.put_str_clipped(mut g, 1, y, if w > 1 { w - 1 } else { 1 }, prompt, pstyle)
-    let avail = if w > x + 2 { w - x - 2 } else { 1 }
+    let h = input_height(a, w)
+    terminal.clear_rect(mut g, terminal.rect(0, y, w, h), base)
+    let cursor_style = terminal.Style { fg: freehand.fx.col(freehand.fx.ACCENT), bg: freehand.fx.col(freehand.fx.ACCENT), attr: terminal.ATTR_NONE }
 
-    let full: str = if a.modal == MODAL_KEY {
-        mask(a.modal_input)
-    } else if a.modal == MODAL_PICKER {
-        a.picker_filter.clone()
-    } else if a.modal == MODAL_RESUME {
-        a.resume_filter.clone()
-    } else {
-        a.input.clone()
+    if a.modal != MODAL_NONE {
+        let prompt: str = if a.modal == MODAL_KEY { "key: " } else if a.modal == MODAL_PICKER || a.modal == MODAL_RESUME { "filter: " } else { "› " }
+        let pstyle = if a.modal == MODAL_KEY {
+            freehand.fx.style(freehand.fx.WARN, terminal.ATTR_BOLD)
+        } else {
+            freehand.fx.style(freehand.fx.ACCENT, terminal.ATTR_BOLD)
+        }
+        let x = terminal.put_str_clipped(mut g, 1, y, if w > 1 { w - 1 } else { 1 }, prompt, pstyle)
+        let avail = if w > x + 2 { w - x - 2 } else { 1 }
+        let full: str = if a.modal == MODAL_KEY {
+            mask(a.modal_input)
+        } else if a.modal == MODAL_PICKER {
+            a.picker_filter.clone()
+        } else if a.modal == MODAL_RESUME {
+            a.resume_filter.clone()
+        } else {
+            a.input.clone()
+        }
+        let cur_cols: u64 = if a.modal == MODAL_KEY {
+            count_chars(a.modal_input[0..a.modal_cursor])
+        } else if a.modal == MODAL_PICKER {
+            width_of(a.picker_filter)
+        } else if a.modal == MODAL_RESUME {
+            width_of(a.resume_filter)
+        } else {
+            width_of(a.input[0..a.cursor])
+        }
+        let start: u64 = 0
+        let cur_rel: u64 = cur_cols
+        if cur_rel >= avail {
+            while cur_rel >= avail && start < full.len() {
+                let nb = next_boundary(full, start)
+                cur_rel -= width_of(full[start..nb])
+                start = nb
+            }
+        }
+        let shown: view str = full[start..]
+        let _ = terminal.put_str_clipped(mut g, x, y, avail, shown, freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE))
+        let cx = x + cur_rel
+        if cx < w { terminal.put_char(mut g, cx, y, std.text.Char(32), cursor_style) }
+        return
     }
-    let empty_normal = a.modal == MODAL_NONE && a.input.is_empty()
-    let cur_cols: u64 = if a.modal == MODAL_KEY {
-        count_chars(a.modal_input[0..a.modal_cursor])
-    } else if a.modal == MODAL_PICKER {
-        width_of(a.picker_filter)
-    } else if a.modal == MODAL_RESUME {
-        width_of(a.resume_filter)
-    } else {
-        width_of(a.input[0..a.cursor])
+
+    // Normal input: paste chips on top, then the prompt and wrapped text lines.
+    let mut_row = y
+    let chip_style = freehand.fx.style_bg(freehand.fx.CODE, freehand.fx.BAND, terminal.ATTR_BOLD)
+    for r in paste_chip_rows(a, w) {
+        let _ = terminal.put_str_clipped(mut g, 1, mut_row, w - 2, r, chip_style)
+        mut_row += 1
     }
-    if empty_normal {
-        let hint: str = if a.busy {
+    let prompt = "› "
+    let pstyle = freehand.fx.style(freehand.fx.ACCENT, terminal.ATTR_BOLD)
+    let x = terminal.put_str_clipped(mut g, 1, mut_row, if w > 1 { w - 1 } else { 1 }, prompt, pstyle)
+    let avail = if w > x + 2 { w - x - 2 } else { 1 }
+    if a.input.is_empty() {
+        let hint: str = if a.pastes.len() > 0 {
+            "Add a message for the pasted content (Enter sends it as is)"
+        } else if a.busy {
             "Write to the model; it reads this before its next step"
         } else {
             "Ask anything · / commands · @ files"
         }
-        let _ = terminal.put_str_clipped(mut g, x, y, avail, hint, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
-        if x < w {
-            let cursor_style = terminal.Style { fg: freehand.fx.col(freehand.fx.ACCENT), bg: freehand.fx.col(freehand.fx.ACCENT), attr: terminal.ATTR_NONE }
-            terminal.put_char(mut g, x, y, std.text.Char(32), cursor_style)
-        }
+        let _ = terminal.put_str_clipped(mut g, x, mut_row, avail, hint, freehand.fx.style(freehand.fx.DIM, terminal.ATTR_NONE))
+        if x < w { terminal.put_char(mut g, x, mut_row, std.text.Char(32), cursor_style) }
         return
     }
-    let start: u64 = 0
-    let cur_rel: u64 = cur_cols
-    if cur_rel >= avail {
-        while cur_rel >= avail && start < full.len() {
-            let nb = next_boundary(full, start)
-            cur_rel -= width_of(full[start..nb])
-            start = nb
+    let lines = input_lines(a.input, avail)
+    let (cur_line, cur_col) = input_cursor_pos(lines, a.input, a.cursor)
+    let max_lines: u64 = 5
+    let start_line = if cur_line + 1 > max_lines { cur_line + 1 - max_lines } else { 0 }
+    let end_line = std.num.min(start_line + max_lines, lines.len())
+    for i in start_line..end_line {
+        let l = lines[i]
+        let row_y = mut_row + (i - start_line)
+        let _ = terminal.put_str_clipped(mut g, x, row_y, avail, a.input[l.start..l.end], freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE))
+        if i == cur_line {
+            let cx = x + cur_col
+            if cx < w { terminal.put_char(mut g, cx, row_y, std.text.Char(32), cursor_style) }
         }
-    }
-    let shown: view str = full[start..]
-    let _ = terminal.put_str_clipped(mut g, x, y, avail, shown, freehand.fx.style(freehand.fx.TEXT, terminal.ATTR_NONE))
-    let cx = x + cur_rel
-    if cx < w {
-        let cursor_style = terminal.Style { fg: freehand.fx.col(freehand.fx.ACCENT), bg: freehand.fx.col(freehand.fx.ACCENT), attr: terminal.ATTR_NONE }
-        terminal.put_char(mut g, cx, y, std.text.Char(32), cursor_style)
     }
 }
 
@@ -2251,7 +2417,8 @@ fn click_at(mut a: App, row: u32) {
         0
     }
     let stage_rows: u64 = if a.slam is .Some(_) { freehand.fx.STAGE_ROWS } else { 0 }
-    let bottom_h = activity_rows + stage_rows + 1 + 1 + 1 + below_h
+    let input_h = input_height(a, w)
+    let bottom_h = activity_rows + stage_rows + 1 + input_h + 1 + below_h
     let conv_h = if h > bottom_h + 1 { h - bottom_h } else { 1 }
     let y = row.to_u64()
     if y >= conv_h { return }
@@ -2748,7 +2915,8 @@ pub fn paint(mut g: terminal.Grid, a: App, now_ns: u64) {
         0
     }
     let stage_rows: u64 = if a.slam is .Some(_) { freehand.fx.STAGE_ROWS } else { 0 }
-    let bottom_h = activity_rows + stage_rows + 1 + 1 + 1 + below_h
+    let input_h = input_height(a, w)
+    let bottom_h = activity_rows + stage_rows + 1 + input_h + 1 + below_h
     let conv_h = if h > bottom_h + 1 { h - bottom_h } else { 1 }
     let content_w = if w > 2 { w - 2 } else { 1 }
 
@@ -2783,7 +2951,7 @@ pub fn paint(mut g: terminal.Grid, a: App, now_ns: u64) {
     paint_rule(mut g, 1, mut_y, w - 2)
     mut_y += 1
     paint_input(mut g, a, mut_y)
-    mut_y += 1
+    mut_y += input_h
     paint_rule(mut g, 1, mut_y, w - 2)
     mut_y += 1
     if menu_h > 0 {
@@ -3008,6 +3176,7 @@ fn resume_session(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys
         if t.last_prompt_tokens > 0 { a.context_tokens = t.last_prompt_tokens }
     }
     a.entries.clear()
+    a.pastes.clear()
     for m in msgs {
         if m.role == "user" {
             if m.content is .Some(t) && !t.trim().is_empty() {
@@ -3051,6 +3220,7 @@ fn new_session(mut a: App) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fail
     a.session = fresh
     a.cfg.session_id = "ses_${std.text.fmt_hex_u64(std.sys.Clock.now(), 16)}"
     a.entries.clear()
+    a.pastes.clear()
     a.context_tokens = 0
     a.cost_text = ""
     a.total_prompt = 0
@@ -3476,6 +3646,52 @@ test "copy and select commands plus Ctrl+Y and F2" {
     a.select_mode = true
     let _ = a.on_key(terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: 3, mods: 0 }, "", 0)
     assert !a.select_mode == false
+}
+
+test "big pastes become chips, small pastes stay inline, Enter expands them" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    let big = ""
+    for i in 0..60 { big.push("word ") }
+    a.insert_paste(big)
+    assert a.pastes.len() == 1 && a.input.is_empty()
+    assert a.pastes[0].chars == count_chars(big.trim_end())
+    assert input_height(a, 80) >= 2
+    assert paste_chip_rows(a, 80)[0].contains("#1")
+    a.insert_paste("summarize this")
+    assert a.input == "summarize this"
+    let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }
+    let act = a.on_key(enter, "", 0)
+    assert act is Act.Turn
+    assert a.pastes.len() == 0
+    assert a.entries.len() == 1 && a.entries[0].kind is Kind.User
+    assert a.entries[0].text.contains("summarize this") && a.entries[0].text.contains("▣ #1")
+    let prompt = a.pending_prompt ?? ""
+    assert prompt.starts_with("summarize this")
+    assert prompt.contains("--- pasted #1 (")
+    assert prompt.contains("word word")
+    let b = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    b.insert_paste("short paste")
+    assert b.pastes.len() == 0 && b.input == "short paste"
+    // backspace on an empty input removes the last chip
+    let c = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    c.insert_paste(big)
+    c.insert_paste(big)
+    assert c.pastes.len() == 2
+    let bs = terminal.Event.Key { code: terminal.KEY_BACKSPACE, mods: 0, kind: terminal.KEY_PRESS }
+    let _ = c.on_key(bs, "", 0)
+    assert c.pastes.len() == 1
+}
+
+test "long input wraps and grows the input box" {
+    let a = App.new("/tmp/s", freehand.config.Config {}, freehand.config.Config {})
+    assert input_height(a, 40) == 1
+    a.input = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    a.cursor = a.input.len()
+    let h = input_height(a, 40)
+    assert h >= 2
+    let lines = input_lines(a.input, input_avail(40))
+    let (cl, cc) = input_cursor_pos(lines, a.input, a.cursor)
+    assert cl == lines.len() - 1 && cc >= 0
 }
 
 test "kfmt shortens token counts" {
